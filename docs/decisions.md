@@ -186,3 +186,65 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
 - The full M1b design (codecs, kernels, batch, threading; 42 reversible decisions) was made by
   a design workflow with an adversarial critique per area; the reversible decisions are
   recorded below as each part lands.
+
+## 2026-12-04 — M1b decisions (reversible)
+
+Codecs:
+- **JPEG decode: zune-jpeg 0.5.15, `std` only** (scalar, `forbid(unsafe_code)`), strict mode:
+  a file that simply ends early fails. *Known limit (M1b review):* a file cut inside the image data and then closed with an EOI marker loads without error, with wrong pixels below the cut; detecting it would need a second entropy decoder. Refused: CMYK/YCCK (also Adobe
+  transform 0), 12-bit, arithmetic, lossless and hierarchical JPEG. **JPEG encode:
+  jpeg-encoder 0.7.1 without `simd`** (integer DCT), baseline, standard tables, always 4:4:4,
+  default q90. **WebP: image-webp 0.2.5**, output lossless only; animated WebP refused.
+- **Input format by signature, output format by extension.** EXIF orientation and ICC are
+  ignored.
+- **`peek_header` is an upper bound the codec must keep:** zune is capped at the header's
+  size and must report the same size and components; image-webp must agree on size, alpha
+  and "not animated". A VP8X chunk must be exactly 10 bytes and its canvas must equal the
+  inner image. VP8L Huffman tables are reserved at `min(300 × chunk bytes, 3 GiB)` (a 3.8 MB
+  file peaked at 689 MB), so lossless WebPs over about 6 MB fail the default budget.
+- **After a JPEG decode every pixel must be opaque**, else `bad jpeg: image data ends before
+  the last pixel`. The codec fuzz found files (a DQT inside the scan, then EOI) that zune
+  accepts in strict mode while leaving the bottom unwritten.
+- **Encode scratch is reserved before encoding:** PNG `16·px + 1 MiB`, JPEG `6·px + 64 KiB +
+  1 MiB` with the output capped at `6·px + 64 KiB` (the plan's `6·px` was too small: a 1×1
+  JPEG is about 631 bytes), WebP `16·px + 1 MiB`. PNG and JPEG write into a capped buffer.
+- **`save(img, path, [quality])`:** quality 1..100 for `.jpg`/`.jpeg` only. A `.jpg` with any
+  pixel that is not fully opaque is an error (no silent compositing). The `wrote` line marks
+  lossy files.
+- **Every codec call runs under `catch_unwind`;** codec error text is cut at 80 characters.
+  The JPEG header walk is stricter than zune (any non-`FF` byte where a marker belongs is an
+  error). The PNG header also reads `tRNS`. PNG decodes into one `w·h·4` buffer.
+- **IJG licence:** a cargo-deny exception for jpeg-encoder only, text in NOTICE.
+
+Kernels:
+- **One separable engine for resize, blur and sharpen:** premultiplied u16, i32 weights
+  summing to 2^22, i64 accumulators, half-up rounding, edges folded. This replaces the plan's
+  i16/i32: at 14 bits, 32768→1 was off by over 100 levels; at 22 bits by 0. Floats only build
+  tables, through libm. `gauss_taps` drops weights that round to 0 (found for sigma 34/35,
+  where they broke the table-size bound; values unchanged).
+- **resize:** Lanczos3 only, sRGB, one side keeps the aspect ratio (computed in u128); same
+  size returns the input. **blur:** Gaussian, sigma 30..2000 hundredths. **sharpen:** unsharp
+  mask on that blur, alpha unchanged. **levels/curves:** 256-entry LUTs on RGB where alpha > 0,
+  Photoshop gamma convention, curves monotone (Steffen) and flat outside the points.
+  **composite:** integer Porter-Duff over, base first, then top; negative offsets clip; no
+  overlap is an error. **diff_vs(ref, tol=0, max=0):** a check, Chebyshev RGBA, pairs with
+  both alphas 0 are equal, sizes must match.
+- **Same-size ops keep the bytes of pixels that stay alpha 0; masked ops change nothing
+  outside the mask** (blur/sharpen still read neighbours outside it).
+- **Each kernel reserves its work space from one `Work` struct** before allocating.
+
+Threading and batch:
+- **Fixed row bands (≥ 64 Ki px, layout from width only), combined in band order;** at most 16
+  threads; per-thread scratch is always reserved for 16, so the budget verdict does not depend
+  on the machine. The library defaults to 1 thread; the CLI uses `--threads` or the core count
+  (max 16). A band panic is re-raised from the lowest band.
+- **Batch runs files one after another** (`--jobs` waits for M3 benchmarks), each file its own
+  transaction from the same starting session; the batch continues after a failure and writes
+  the files that succeeded. A batch script may save only to `output()`. The script is parsed
+  once; a syntax error prints once.
+- **Glob:** `*` and `?` in the file name only, case-insensitive per character, a leading `.`
+  must be literal, byte order, file names with `\` refused, at most 10,000 matches.
+- **Report formats:** each batch file starts with `file <input> -> <output>`; the last line
+  is `batch N ok, M failed[: names]`. Stem cuts at the last dot unless it is the first
+  character.
+- **Determinism is proven by golden files on both OSes** plus one release-profile `det_` run.
