@@ -230,7 +230,8 @@ cargo build --release   # one binary: target/release/pigment
 cargo test --workspace  # PIGMENT_BLESS=1 regenerates fixtures and golden files
 ```
 
-Release binary after M1 (CI, x86_64): 694 KB on Windows, 796 KB on Linux.
+Release binary after M1b (CI, x86_64): 1,494 KB on Windows, 1,518 KB on Linux. Most of the
+growth since M1 (about 700 KB) is the JPEG and WebP codecs.
 
 ## Credits
 

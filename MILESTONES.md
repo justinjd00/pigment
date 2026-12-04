@@ -4,8 +4,8 @@
 |---|---|---|
 | M0 | Thinnest slice: workspace, PNG I/O, sandbox + limits, `pigment eval` with `load \| crop \| save`, compact report, CI on Windows + Linux | **done** (2026-12-04) |
 | M1 | Masks, recolor, checks, strict rollback | **done** (2026-12-04) |
-| M1b | JPEG/WebP, resize, blur/sharpen, levels/curves, composite, diff_vs, batch, threading | next |
-| M2 | MCP server (3 tools), sessions with named masks + checkpoints, token budget test | planned |
+| M1b | JPEG/WebP, resize, blur/sharpen, levels/curves, composite, diff_vs, batch, threading | **done** (2026-12-05) |
+| M2 | MCP server (3 tools), sessions with named masks + checkpoints, token budget test | next |
 | M3 | Previews (downscale, diff heatmap, before/after) + benchmarks vs PIL and ImageMagick | planned |
 | M4 | Made-of-Tales face-line recolor workflow | blocked: needs house colour rule + sample pages from the owner |
 | M5 | Live viewer | to be detailed with the owner |
@@ -34,6 +34,30 @@ and error text, missing memory budget, and smaller CLI/lexer issues). All are fi
 regression tests in `crates/pigment/tests/m0_hardening.rs` and `crates/pigment-io/tests/sandbox.rs`;
 see `docs/decisions.md`. Totals: 52 tests, 0 failures on Windows; CI runs the same suite on
 Windows and Linux.
+
+## M1b — done
+
+| Criterion | Test |
+|---|---|
+| Codecs and kernel tables give the same bytes on Windows and Linux (debug and release) | `det_*` in `det_codecs.rs`, `det_kernel.rs` (golden files, CI release run) |
+| JPEG/WebP load and save; hostile files refused before allocation | `codecs.rs` (`bomb_jpeg_*`, `bomb_webp_*`, `m1b_jpeg_rejects`, `m1b_codec_fuzz_no_panic`), `m1b_codecs.rs` (`bomb_webp_vp8l_huffman_groups`, `m1b_animated_webp_rejected`, save rules) |
+| Resize, blur, sharpen match a serial reference and their goldens | `m1b_resize_matches_reference`, `m1b_blur_sharpen_match_reference`, `m1b_resize_lanczos_golden`, `m1b_blur_integer_golden`, `m1b_resize_identity`, `bomb_resize_target` |
+| levels, curves, composite, diff_vs exact | `m1b_levels_lut_golden`, `m1b_curves_monotone_through_points`, `m1b_composite_exact`, `m1b_diff_vs_max` |
+| Masked ops change nothing outside the mask; transparent pixels keep their bytes | `m1b_masked_ops_unchanged_outside`, `m1b_alpha0_bytes_kept` |
+| 1 thread or 16: same bytes, same report, same budget verdict | `m1b_threads_1_vs_n_same_bytes`, `m1b_threads_kernels_same_bytes`, `m1b_threads_budget_independent`, `par_*` |
+| Fractions in hundredths; decimals teach the rule | `m1b_fraction_teaching_errors`, `decimals_teach_the_x100_rule` |
+| Batch stays in the roots, one transaction per file | `m1b_batch_respects_root_atomic_per_file`, `m1b_batch_report_golden`, `glob_*`, `m1b_batch_*` |
+
+An adversarial review of M1b (5 reviewers, every finding re-run by a verifier) confirmed 29
+findings (one rejected). The serious ones: a JPEG with many XMP segments took quadratic time,
+encoded output held memory the budget did not see, an image piped into a check constructor
+passed silently, temp files could delete an existing file, and Windows short names or case
+folding let one batch output replace another file. All are fixed with regression tests in
+`crates/pigment-io/tests/m1b_review.rs` and `crates/pigment/tests/m1b_review.rs`, except one
+documented limit: a JPEG cut inside its image data and closed with an EOI marker loads with
+wrong pixels below the cut (pinned by `jpeg_cut_in_scan_then_eoi_loads_known_limit`).
+Totals: 202 tests on Windows, 205 on Linux (3 Linux-only), plus 8 release `det_` runs, 0
+failures (CI). Release binary 1,494 KB on Windows, 1,518 KB on Linux.
 
 ## M1 — done
 
