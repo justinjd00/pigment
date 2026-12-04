@@ -1,7 +1,7 @@
 //! Decompression bombs and oversized inputs are refused before big allocations.
 
 use pigment_core::{Image, Limits};
-use pigment_io::{Sandbox, decode, decode_png, encode_png, load};
+use pigment_io::{Sandbox, decode, encode_png, load};
 use std::path::PathBuf;
 
 fn crc32(data: &[u8]) -> u32 {
@@ -54,7 +54,7 @@ fn bomb_png_ztxt() {
     png.extend(chunk(b"zTXt", &payload));
     png.extend_from_slice(&small[at..]);
     let start = std::time::Instant::now();
-    let img = decode_png(&png, &Limits::default()).unwrap();
+    let img = decode(&png, &Limits::default()).unwrap();
     assert_eq!(img.pixel(0, 0), [1, 2, 3, 255]);
     assert!(start.elapsed().as_secs() < 2, "zTXt must be skipped, not inflated");
 }

@@ -142,7 +142,9 @@ fn eval_memory_budget_counts_each_image_once() {
     let r = root("budget");
     let sb = Sandbox::new(&[&r]).unwrap();
     let one = 96 * 96 * 4;
-    let limits = Limits { max_eval_bytes: 2 * one + one / 2, ..Limits::default() };
+    // A load also reserves the PNG decoder's scratch (1 MiB) and the file bytes while it runs.
+    let load = (1 << 20) + fs::metadata(r.join("lines.png")).unwrap().len();
+    let limits = Limits { max_eval_bytes: 2 * one + one / 2 + load, ..Limits::default() };
     // Names share one image: no copies are counted.
     eval("a = load(\"lines.png\")\nb = a\nc = b\nd = load(\"lines.png\")", &sb, &limits).unwrap();
     let e =

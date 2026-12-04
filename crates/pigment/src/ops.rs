@@ -78,7 +78,7 @@ pub(crate) const OPS: &[Op] = &[
     Op { name: "palette_in", params: &[p("mask", Req), p("palette", Req), p("tol", Int(0))], run: op_palette_in },
     Op { name: "palette_map", params: &[p("img", Req), p("palette", Req), p("mask", Opt)], run: op_palette_map },
     Op { name: "recolor", params: &[p("img", Req), p("mask", Req), p("to", Req)], run: op_recolor },
-    Op { name: "save", params: &[p("img", Req), p("path", Req)], run: op_save },
+    Op { name: "save", params: &[p("img", Req), p("path", Req), p("quality", Opt)], run: op_save },
     Op { name: "shrink", params: &[p("mask", Req), p("n", Int(1))], run: op_shrink },
     Op { name: "size_eq", params: &[p("w", Req), p("h", Req)], run: op_size_eq },
     Op { name: "unchanged_outside", params: &[p("mask", Req)], run: op_unchanged_outside },
@@ -280,11 +280,12 @@ fn op_load(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     }
     let bytes =
         ctx.sandbox.read_file(&path, ctx.limits.max_file_bytes, "max_file_bytes").map_err(|e| Error::io(at, e))?;
-    if let Some((w, h)) = pigment_io::peek_dims(&bytes) {
-        ctx.limits.check_dims(w, h).map_err(|e| Error::io(at, format!("{path}: {e}")))?;
-        a.reserve(ctx, rgba_bytes(w, h))?;
-    }
-    let img = pigment_io::decode(&bytes, ctx.limits).map_err(|e| Error::io(at, format!("{path}: {e}")))?;
+    let io = |e: String| Error::io(at, format!("{path}: {e}"));
+    let h = pigment_io::peek_header(&bytes).map_err(io)?;
+    ctx.limits.check_dims(h.width, h.height).map_err(io)?;
+    // The pixels, the decoder's scratch, and the file bytes held while it runs.
+    a.reserve(ctx, rgba_bytes(h.width, h.height) + h.scratch_bytes + bytes.len() as u64)?;
+    let img = pigment_io::decode_with_header(&bytes, &h).map_err(io)?;
     ctx.lines.push(format!("l{} load {path} {}x{}", a.line(), img.width(), img.height()));
     Ok(Value::Image(ctx.hold_image(img)))
 }
@@ -316,10 +317,22 @@ fn op_save(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
             return Err(Error::script(at, format!("{dir} needs {file} to be a directory, but it is saved as a file")));
         }
     }
-    let bytes = pigment_io::encode_for_path(&path, &img.v).map_err(|e| Error::io(at, e))?;
-    a.reserve(ctx, bytes.len() as u64)?;
-    let bytes = ctx.hold_bytes(bytes);
-    ctx.pending.push(Pending { path, key, span: at, bytes, w: img.v.width(), h: img.v.height() });
+    let (w, h) = (img.v.width(), img.v.height());
+    let f = pigment_io::output_format(&path, None).map_err(|e| Error::io(at, e))?;
+    let quality = match &a.slots[2] {
+        None => None,
+        Some(s) => {
+            let Value::Int(q) = s.value else { return Err(a.type_err(s, "quality", "int")) };
+            pigment_io::output_format(&path, Some(q)).map_err(|e| Error::script(s.span, e))?;
+            Some(q as u8) // 1..=100, checked above
+        }
+    };
+    // Encoders allocate as they go: check their worst case before starting one.
+    a.reserve(ctx, pigment_io::encode_scratch(f, w, h))?;
+    let enc = pigment_io::encode_for_path(&path, &img.v, quality).map_err(|e| Error::io(at, e))?;
+    a.reserve(ctx, enc.bytes.len() as u64)?;
+    let bytes = ctx.hold_bytes(enc.bytes);
+    ctx.pending.push(Pending { path, key, span: at, bytes, w, h, note: enc.note });
     Ok(Value::Image(img))
 }
 

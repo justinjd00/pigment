@@ -19,7 +19,7 @@
 use pigment_core::fixtures::{self, Rng};
 use pigment_core::{Image, Limits};
 use pigment_io::det::{CappedVec, decode_jpeg_raw, decode_webp_raw, encode_jpeg, encode_webp};
-use pigment_io::{decode_png, encode_png};
+use pigment_io::{decode, encode_png};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -58,7 +58,7 @@ fn golden_pixels(name: &str, actual: &Image) {
         std::fs::write(&p, encode_png(actual).unwrap()).unwrap();
     }
     let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e} (PIGMENT_BLESS=1 to create)", p.display()));
-    let want = decode_png(&bytes, &Limits::default()).unwrap();
+    let want = decode(&bytes, &Limits::default()).unwrap();
     assert_eq!(
         (want.width(), want.height()),
         (actual.width(), actual.height()),
@@ -141,7 +141,7 @@ fn det_encode_png_golden() {
     // Incompressible data and degenerate sizes stay inside the output cap and round-trip.
     for img in [noise(257, 131, 7), noise(1, 1, 1), noise(1, 300, 2), noise(300, 1, 3), noise(1024, 64, 4)] {
         let bytes = encode_png(&img).unwrap_or_else(|e| panic!("{img:?}: {e}"));
-        assert_eq!(decode_png(&bytes, &Limits::default()).unwrap(), img);
+        assert_eq!(decode(&bytes, &Limits::default()).unwrap(), img);
     }
 }
 

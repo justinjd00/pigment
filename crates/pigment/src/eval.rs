@@ -181,6 +181,8 @@ pub(crate) struct Pending {
     pub bytes: Held<Vec<u8>>,
     pub w: u32,
     pub h: u32,
+    /// Appended to the report's `wrote` line, e.g. that a JPEG is lossy.
+    pub note: Option<String>,
 }
 
 pub(crate) struct Ctx<'a> {
@@ -305,7 +307,8 @@ fn commit(mut ctx: Ctx) -> Result<Report, Error> {
             return Err(err);
         }
         written.push(p.path.clone());
-        ctx.lines.push(format!("wrote {} {}x{}", p.path, p.w, p.h));
+        let note = p.note.as_ref().map(|n| format!(" {n}")).unwrap_or_default();
+        ctx.lines.push(format!("wrote {} {}x{}{note}", p.path, p.w, p.h));
     }
     Ok(Report { lines: ctx.lines, written })
 }

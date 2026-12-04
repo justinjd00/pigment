@@ -1,7 +1,7 @@
 //! Regression tests for the M1 adversarial review: shapes, memory budget, baselines, labels
 //! and agent-facing text. Each test names the defect it guards against.
 
-use pigment::{Limits, Sandbox, Session, eval};
+use pigment::{Image, Limits, Sandbox, Session, eval};
 use pigment_core::fixtures;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,9 +68,22 @@ fn named_shape_errors_point_at_the_use() {
 #[test]
 fn budget_counts_every_live_mask() {
     let r = root("budget");
-    let px = 96 * 96;
+    // A 1024x1024 page, so the 1 MiB a PNG load reserves for its decoder is one mask's worth.
+    let px = 1024 * 1024;
+    let mut page = Image::filled(1024, 1024, [255, 255, 255, 255]);
+    for y in 100..140 {
+        for x in 100..900 {
+            page.set_pixel(x, y, [0, 0, 0, 255]);
+        }
+    }
+    fs::write(r.join("big.png"), pigment_io::encode_png(&page).unwrap()).unwrap();
+    const PRE: &str = "img = load(\"big.png\")
+m = lines(img)
+n = color(img, #ffffff)
+";
     // Image (4 px-bytes) + m + n = 6; the budget allows a few more masks only.
     let lim = Limits { max_eval_bytes: 4 * px + 6 * px, ..Limits::default() };
+    assert!(run_with(&r, PRE, &lim).is_ok());
     // Masks held in check values used to be invisible to the budget.
     let script =
         format!("{PRE}{}", (0..8).map(|i| format!("c{i} = unchanged_outside(alpha(img))\n")).collect::<String>());

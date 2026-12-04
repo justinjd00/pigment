@@ -49,7 +49,7 @@ fn run(root: &PathBuf, script: &str) -> Result<pigment::Report, pigment::Error> 
 fn m0_pipe_crop_matches_golden() {
     let r = root("crop_pixels");
     run(&r, &crop_script()).unwrap();
-    let out = pigment_io::decode_png(&fs::read(r.join("out/face.png")).unwrap(), &Limits::default()).unwrap();
+    let out = pigment_io::decode(&fs::read(r.join("out/face.png")).unwrap(), &Limits::default()).unwrap();
     let want = fixtures::lines().crop(Rect { x: 24, y: 24, w: 48, h: 48 }).unwrap();
     assert_eq!(out, want);
     for y in 0..48 {

@@ -29,7 +29,7 @@ fn fixtures_regenerate_identically() {
 fn m0_png_roundtrip_lossless() {
     for (name, img) in fixtures::all() {
         let bytes = pigment_io::encode_png(&img).unwrap();
-        let back = pigment_io::decode_png(&bytes, &Limits::default()).unwrap();
+        let back = pigment_io::decode(&bytes, &Limits::default()).unwrap();
         assert_eq!(back, img, "{name}");
     }
 }

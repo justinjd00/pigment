@@ -1,39 +1,59 @@
-use pigment_core::{Image, Limits};
+use pigment_core::Image;
 use png::{BitDepth, ColorType, Compression, Decoder, Encoder, Transformations};
 use std::io::{self, Cursor, Write};
 
-/// Decodes a PNG to RGBA8. 16-bit samples are reduced to their high byte, palettes and
-/// low bit depths are expanded. Text and ICC chunks are skipped unread (no zTXt bombs).
-pub fn decode_png(bytes: &[u8], limits: &Limits) -> Result<Image, String> {
+/// Decodes a PNG whose IHDR says `w` x `h` to RGBA8. 16-bit samples are reduced to their
+/// high byte, palettes and low bit depths are expanded. Text and ICC chunks are skipped
+/// unread (no zTXt bombs). The pixels are read into one `4wh` buffer and grey, grey + alpha
+/// and RGB are spread to RGBA in place, from the end.
+pub(crate) fn decode_png(bytes: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut dec = Decoder::new(Cursor::new(bytes));
     dec.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
     dec.set_ignore_text_chunk(true);
     dec.set_ignore_iccp_chunk(true);
-    let (w, h) = {
-        let info = dec.read_header_info().map_err(|e| format!("bad png: {e}"))?;
-        (info.width, info.height)
-    };
-    limits.check_dims(w, h)?;
-    // Header is within limits; cap the decoder's own allocations to what this image needs.
-    let need = (w as usize) * (h as usize) * 8 + (1 << 20);
-    dec.set_limits(png::Limits { bytes: need });
-    let mut reader = dec.read_info().map_err(|e| format!("bad png: {e}"))?;
-    let size = reader.output_buffer_size().ok_or("bad png: output too large")?;
-    let mut buf = vec![0; size];
-    let frame = reader.next_frame(&mut buf).map_err(|e| format!("bad png: {e}"))?;
-    buf.truncate(frame.buffer_size());
-    let px = w as usize * h as usize;
-    let rgba = match frame.color_type {
-        ColorType::Rgba => buf,
-        ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
-        ColorType::GrayscaleAlpha => buf.as_chunks::<2>().0.iter().flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
-        ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        ColorType::Indexed => return Err("bad png: palette was not expanded".into()),
-    };
-    if rgba.len() != px * 4 {
-        return Err(format!("bad png: decoded {} bytes for {w}x{h}", rgba.len()));
+    let info = dec.read_header_info().map_err(|e| lib_err("bad png", e))?;
+    if (info.width, info.height) != (w, h) {
+        return Err("bad png: header differs from the image data".into());
     }
-    Image::from_rgba8(w, h, rgba)
+    // Cap the decoder's own allocations to what this image needs.
+    let n = w as usize * h as usize;
+    dec.set_limits(png::Limits { bytes: n * 8 + (1 << 20) });
+    let mut reader = dec.read_info().map_err(|e| lib_err("bad png", e))?;
+    let mut px = vec![0; n * 4];
+    let frame = reader.next_frame(&mut px).map_err(|e| lib_err("bad png", e))?;
+    let channels = match (frame.color_type, frame.bit_depth) {
+        (ColorType::Rgba, BitDepth::Eight) => 4,
+        (ColorType::Rgb, BitDepth::Eight) => 3,
+        (ColorType::GrayscaleAlpha, BitDepth::Eight) => 2,
+        (ColorType::Grayscale, BitDepth::Eight) => 1,
+        (c, d) => return Err(format!("bad png: decoded as {c:?} {d:?}")),
+    };
+    if (frame.width, frame.height) != (w, h) || frame.buffer_size() != n * channels {
+        return Err(format!("bad png: first frame is not {w}x{h}"));
+    }
+    // Going from the last pixel down, no pixel is overwritten before it has been moved.
+    match channels {
+        3 => {
+            for i in (0..n).rev() {
+                px.copy_within(3 * i..3 * i + 3, 4 * i);
+                px[4 * i + 3] = 255;
+            }
+        }
+        2 => {
+            for i in (0..n).rev() {
+                let (g, a) = (px[2 * i], px[2 * i + 1]);
+                px[4 * i..4 * i + 4].copy_from_slice(&[g, g, g, a]);
+            }
+        }
+        1 => {
+            for i in (0..n).rev() {
+                let g = px[i];
+                px[4 * i..4 * i + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => {}
+    }
+    Ok(px)
 }
 
 /// An upper bound on the PNG file `encode_png` writes for a `w`x`h` RGBA8 image.
@@ -125,11 +145,24 @@ fn lib_err(what: &str, err: impl std::fmt::Display) -> String {
 /// fail), and frame dimensions bounded by `max_w` x `max_h` before any pixel buffer exists.
 /// Returns width, height, the frame's component count, and the pixels.
 pub fn decode_jpeg_raw(bytes: &[u8], max_w: u32, max_h: u32) -> Result<(u32, u32, u8, Vec<u8>), String> {
+    decode_jpeg(bytes, max_w, max_h, None)
+}
+
+/// [`decode_jpeg_raw`], and with `expect = Some(nf)` the frame must be exactly `max_w` x
+/// `max_h` with `nf` components (checked before the pixel buffer is allocated).
+pub(crate) fn decode_jpeg(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    expect: Option<u8>,
+) -> Result<(u32, u32, u8, Vec<u8>), String> {
     use zune_jpeg::JpegDecoder;
+    use zune_jpeg::errors::DecodeErrors;
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
 
+    let differs = || "bad jpeg: frame header differs from the first SOF".to_string();
     let opts = DecoderOptions::default()
         .set_max_width(max_w as usize)
         .set_max_height(max_h as usize)
@@ -137,20 +170,32 @@ pub fn decode_jpeg_raw(bytes: &[u8], max_w: u32, max_h: u32) -> Result<(u32, u32
         .set_strict_mode(true)
         .jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut dec = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
-    dec.decode_headers().map_err(|e| lib_err("bad jpeg", e))?;
+    dec.decode_headers().map_err(|e| match e {
+        // zune found a frame larger than the bound: not the frame the header walk found.
+        DecodeErrors::Format(s) if s.starts_with("Image width ") || s.starts_with("Image height ") => differs(),
+        e => lib_err("bad jpeg", e),
+    })?;
     let (w, h) = dec.dimensions().ok_or("bad jpeg: no frame header (SOF) found")?;
     let comps = dec.info().ok_or("bad jpeg: no frame header (SOF) found")?.components;
+    let (w, h) = (u32::try_from(w).map_err(|_| differs())?, u32::try_from(h).map_err(|_| differs())?);
+    if expect.is_some_and(|nf| (w, h, comps) != (max_w, max_h, nf)) {
+        return Err(differs());
+    }
     match dec.input_colorspace() {
         Some(ColorSpace::YCbCr | ColorSpace::Luma | ColorSpace::RGB) => {}
         other => return Err(format!("unsupported jpeg: {other:?} colour")),
     }
-    let (w, h) = (u32::try_from(w).map_err(|_| "bad jpeg: width")?, u32::try_from(h).map_err(|_| "bad jpeg: height")?);
     let n = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)).ok_or("bad jpeg: image too large")?;
     if dec.output_buffer_size() != Some(n) {
         return Err(format!("bad jpeg: output size differs from {w}x{h} RGBA"));
     }
     let mut px = vec![0; n];
     dec.decode_into(&mut px).map_err(|e| lib_err("bad jpeg", e))?;
+    // Every pixel zune writes is opaque. At a stray marker inside the scan data followed by
+    // EOI it stops and returns Ok, leaving the rest of the (zeroed) buffer unwritten.
+    if px.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
+        return Err("bad jpeg: image data ends before the last pixel".into());
+    }
     Ok((w, h, comps, px))
 }
 
@@ -158,15 +203,24 @@ pub fn decode_jpeg_raw(bytes: &[u8], max_w: u32, max_h: u32) -> Result<(u32, u32
 /// bilinear ("fancy") upsampling. Returns width, height, whether the file has alpha, and
 /// the pixels; without alpha, every pixel's alpha is 255.
 pub fn decode_webp_raw(bytes: &[u8]) -> Result<(u32, u32, bool, Vec<u8>), String> {
+    decode_webp(bytes, None)
+}
+
+/// [`decode_webp_raw`], and with `expect = Some((w, h, alpha))` the decoder must report
+/// exactly that, and a still image, before any pixel buffer is allocated.
+pub(crate) fn decode_webp(bytes: &[u8], expect: Option<(u32, u32, bool)>) -> Result<(u32, u32, bool, Vec<u8>), String> {
     use image_webp::{UpsamplingMethod, WebPDecoder};
 
     let mut dec = WebPDecoder::new(Cursor::new(bytes)).map_err(|e| lib_err("bad webp", e))?;
+    let (w, h) = dec.dimensions();
+    let alpha = dec.has_alpha();
+    if expect.is_some_and(|e| e != (w, h, alpha) || dec.is_animated()) {
+        return Err("bad webp: header differs from the image data".into());
+    }
     if dec.is_animated() {
         return Err("unsupported webp: animated; only still images are supported".into());
     }
     dec.set_lossy_upsampling(UpsamplingMethod::Bilinear);
-    let (w, h) = dec.dimensions();
-    let alpha = dec.has_alpha();
     let n = (w as usize).checked_mul(h as usize).ok_or("bad webp: image too large")?;
     let bpp = if alpha { 4 } else { 3 };
     if dec.output_buffer_size() != n.checked_mul(bpp) {

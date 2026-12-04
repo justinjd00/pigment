@@ -336,7 +336,8 @@ const OPS: &[&str] = &[
     "changed_max",
     "fooo",
 ];
-const PARAMS: &[&str] = &["tol", "conn", "dark", "soft", "min", "max", "n", "to", "base", "mask", "x", "path"];
+const PARAMS: &[&str] =
+    &["tol", "conn", "dark", "soft", "min", "max", "n", "to", "base", "mask", "x", "path", "quality"];
 
 fn pick<'a>(rng: &mut Rng, xs: &[&'a str]) -> &'a str {
     xs[rng.below(xs.len() as u32) as usize]
@@ -349,7 +350,17 @@ fn expr(rng: &mut Rng, depth: u32) -> String {
             2 => pick(rng, &["#000", "#7a3b2e", "#ffffffff", "#0000"]).to_string(),
             3 => pick(
                 rng,
-                &["\"lines.png\"", "\"flats.png\"", "\"o.png\"", "\"sub/o.png\"", "\"../x.png\"", "\"ink\"", "\"\""],
+                &[
+                    "\"lines.png\"",
+                    "\"flats.png\"",
+                    "\"o.png\"",
+                    "\"sub/o.png\"",
+                    "\"../x.png\"",
+                    "\"ink\"",
+                    "\"\"",
+                    "\"o.jpg\"",
+                    "\"o.webp\"",
+                ],
             )
             .to_string(),
             _ => pick(rng, &["page", "m", "house", "x", "nope"]).to_string(),
