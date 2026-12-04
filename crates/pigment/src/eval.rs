@@ -3,23 +3,62 @@
 use crate::lex::lex;
 use crate::ops::{OPS, Op, ParamDefault};
 use crate::parse::{Arg, BinOp, Call, Expr, Stmt, parse};
-use crate::{Error, ErrorKind, Span, did_you_mean};
-use pigment_core::{Image, Limits, Mask};
+use crate::{Error, ErrorKind, Span, clip, did_you_mean};
+use pigment_core::{Image, Limits, Mask, Rect};
 use pigment_io::Sandbox;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// A mask that takes its size from the image it meets (`bbox(...)`, `all()`, and algebra on
-/// them). Fails if it does not fit that size.
-pub(crate) type Shape = Arc<dyn Fn(u32, u32) -> Result<Mask, Error> + Send + Sync>;
+/// The eval's memory budget: bytes of every live image, mask and encoded output.
+pub(crate) struct Budget {
+    used: Cell<u64>,
+    max: u64,
+}
+
+/// A value whose bytes count toward the budget for as long as it lives, wherever it is held:
+/// a variable, a half-evaluated expression, a check, a pending save.
+pub(crate) struct Held<T> {
+    pub v: T,
+    bytes: u64,
+    budget: Rc<Budget>,
+}
+
+impl<T> Drop for Held<T> {
+    fn drop(&mut self) {
+        self.budget.used.set(self.budget.used.get() - self.bytes);
+    }
+}
+
+pub(crate) type ImageV = Rc<Held<Image>>;
+pub(crate) type MaskV = Rc<Held<Arc<Mask>>>;
+
+/// A mask without a size yet (`bbox(...)`, `all()`, or one of those inverted). It takes the
+/// size of the image or mask it meets. Plain data, so it is cheap to keep and to drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+    /// `None` is the whole image.
+    pub rect: Option<Rect>,
+    pub inverted: bool,
+}
+
+impl Shape {
+    pub(crate) fn resolve(&self, w: u32, h: u32) -> Result<Mask, String> {
+        let m = match self.rect {
+            None => Mask::full(w, h),
+            Some(r) => Mask::from_rect(w, h, r)?,
+        };
+        Ok(if self.inverted { m.not() } else { m })
+    }
+}
 
 /// A runtime value. Images and masks are shared, so naming or passing one never copies pixels.
 #[derive(Clone)]
 pub(crate) enum Value {
-    Image(Rc<Image>),
-    Mask(Arc<Mask>),
+    Image(ImageV),
+    Mask(MaskV),
     Shape(Shape),
     Int(i64),
     Str(String),
@@ -50,17 +89,10 @@ pub(crate) enum Named {
 }
 
 impl Named {
-    fn value(&self) -> Value {
-        match self {
-            Named::Mask(m) => Value::Mask(m.clone()),
-            Named::Shape(s) => Value::Shape(s.clone()),
-        }
-    }
-
     fn same(&self, other: &Named) -> bool {
         match (self, other) {
             (Named::Mask(a), Named::Mask(b)) => Arc::ptr_eq(a, b),
-            (Named::Shape(a), Named::Shape(b)) => Arc::ptr_eq(a, b),
+            (Named::Shape(a), Named::Shape(b)) => a == b,
             _ => false,
         }
     }
@@ -145,8 +177,8 @@ pub(crate) struct Pending {
     /// Where the file will land, lower-cased for comparison (so `A.png` and `a.png` clash on
     /// every OS, as they would on Windows).
     pub key: PathBuf,
-    pub line: u32,
-    pub bytes: Vec<u8>,
+    pub span: Span,
+    pub bytes: Held<Vec<u8>>,
     pub w: u32,
     pub h: u32,
 }
@@ -155,11 +187,11 @@ pub(crate) struct Ctx<'a> {
     pub sandbox: &'a Sandbox,
     pub limits: &'a Limits,
     pub session: &'a Session,
+    budget: Rc<Budget>,
     pub vars: BTreeMap<String, Value>,
-    /// Masks named in this eval; they join the session if the eval succeeds.
-    pub named: BTreeMap<String, Named>,
-    /// The head value of each pipe being evaluated, innermost last: the baseline for checks.
-    pub bases: Vec<Value>,
+    /// Masks named in this eval (held, so they count toward the budget); they join the
+    /// session if the eval succeeds.
+    pub named: BTreeMap<String, Value>,
     pub lines: Vec<String>,
     pub pending: Vec<Pending>,
     ops_run: usize,
@@ -179,10 +211,12 @@ pub(crate) struct Slot {
 pub(crate) struct Args {
     pub span: Span,
     pub op: &'static str,
-    /// The call as written (without a piped-in first argument).
+    /// The call as written, with a piped-in value shown as its first argument.
     pub label: String,
     pub slots: Vec<Option<Slot>>,
     pub rest: Vec<Slot>,
+    /// For a pipe stage: the pipe's head value, the baseline of checks.
+    pub base: Option<Value>,
 }
 
 /// Runs `script` as one transaction inside `sandbox`, with a fresh session.
@@ -209,18 +243,24 @@ fn eval_here(
     }
     let script = script.strip_prefix('\u{feff}').unwrap_or(script);
     let stmts = parse(&lex(script)?, limits.max_depth)?;
-    let vars = session.masks.iter().map(|(k, v)| (k.clone(), v.value())).collect();
     let mut ctx = Ctx {
         sandbox,
         limits,
         session,
-        vars,
+        budget: Rc::new(Budget { used: Cell::new(0), max: limits.max_eval_bytes }),
+        vars: BTreeMap::new(),
         named: BTreeMap::new(),
-        bases: Vec::new(),
         lines: Vec::new(),
         pending: Vec::new(),
         ops_run: 0,
     };
+    for (k, v) in &session.masks {
+        let v = match v {
+            Named::Mask(m) => Value::Mask(ctx.hold_mask(m.clone())),
+            Named::Shape(s) => Value::Shape(*s),
+        };
+        ctx.vars.insert(k.clone(), v);
+    }
     for st in &stmts {
         match st {
             Stmt::Assign { name, span, expr } => {
@@ -235,7 +275,14 @@ fn eval_here(
             }
         }
     }
-    let named = std::mem::take(&mut ctx.named);
+    let named = std::mem::take(&mut ctx.named)
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            Value::Mask(m) => Some((k, Named::Mask(m.v.clone()))),
+            Value::Shape(s) => Some((k, Named::Shape(s))),
+            _ => None,
+        })
+        .collect();
     Ok((commit(ctx)?, named))
 }
 
@@ -247,16 +294,13 @@ pub(crate) fn is_op(name: &str) -> bool {
 fn commit(mut ctx: Ctx) -> Result<Report, Error> {
     let mut staged = Vec::new();
     for p in &ctx.pending {
-        let s = ctx
-            .sandbox
-            .stage_write(&p.path, &p.bytes)
-            .map_err(|e| Error::new(ErrorKind::Io, Some(Span { line: p.line, col: 1 }), e))?;
+        let s = ctx.sandbox.stage_write(&p.path, &p.bytes.v).map_err(|e| Error::new(ErrorKind::Io, Some(p.span), e))?;
         staged.push(s);
     }
     let mut written = Vec::new();
     for (s, p) in staged.into_iter().zip(&ctx.pending) {
         if let Err(e) = s.commit() {
-            let mut err = Error::new(ErrorKind::Io, Some(Span { line: p.line, col: 1 }), e);
+            let mut err = Error::new(ErrorKind::Io, Some(p.span), e);
             err.written = written;
             return Err(err);
         }
@@ -267,36 +311,61 @@ fn commit(mut ctx: Ctx) -> Result<Report, Error> {
 }
 
 impl Ctx<'_> {
+    fn hold<T>(&self, v: T, bytes: u64) -> Held<T> {
+        self.budget.used.set(self.budget.used.get() + bytes);
+        Held { v, bytes, budget: self.budget.clone() }
+    }
+
+    pub(crate) fn hold_image(&self, img: Image) -> ImageV {
+        let bytes = img.as_rgba8().len() as u64;
+        Rc::new(self.hold(img, bytes))
+    }
+
+    pub(crate) fn hold_mask(&self, m: Arc<Mask>) -> MaskV {
+        let bytes = mask_bytes(&m);
+        Rc::new(self.hold(m, bytes))
+    }
+
+    pub(crate) fn hold_bytes(&self, b: Vec<u8>) -> Held<Vec<u8>> {
+        let n = b.len() as u64;
+        self.hold(b, n)
+    }
+
+    /// Refuses to allocate `new_bytes` (output plus work space) if the eval would then hold
+    /// more than `max_eval_bytes`, counting every image, mask and pending output still alive.
+    pub(crate) fn reserve(&self, new_bytes: u64, span: Span, what: &str) -> Result<(), Error> {
+        let live = self.budget.used.get().saturating_add(new_bytes);
+        if live > self.budget.max {
+            return Err(Error::script(
+                span,
+                format!(
+                    "{what}: this eval would hold {live} bytes of images, masks and work space; max is {} \
+                     (limit max_eval_bytes). split the work into several evals",
+                    self.budget.max
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn eval(&mut self, e: &Expr) -> Result<Value, Error> {
         Ok(match e {
             Expr::Int(n, _) => Value::Int(*n),
             Expr::Str(s, _) => Value::Str(s.clone()),
             Expr::Color(c, _) => Value::Color(*c),
-            Expr::Var(name, span) => self.vars.get(name).cloned().ok_or_else(|| {
-                let hint = did_you_mean(name, self.vars.keys().map(String::as_str));
-                let known = if self.vars.is_empty() {
-                    "none yet".to_string()
-                } else {
-                    self.vars.keys().cloned().collect::<Vec<_>>().join(" ")
-                };
-                Error::script(*span, format!("unknown name '{name}'. {hint}defined: {known}"))
-            })?,
-            Expr::Call(c) => self.call(c, None)?,
+            Expr::Var(name, span) => match self.vars.get(name) {
+                Some(v) => v.clone(),
+                None => return Err(self.unknown_name(name, *span)),
+            },
+            Expr::Call(c) => self.call(c, None, None)?,
             Expr::Pipe { head, stages } => {
-                let mut v = self.eval(head)?;
-                self.bases.push(v.clone());
-                let mut r = Ok(());
+                let base = self.eval(head)?;
+                let (mut v, mut span, mut label) = (base.clone(), head.span(), head.label());
                 for st in stages {
-                    match self.call(st, Some(Slot { value: v.clone(), span: head.span(), label: head.label() })) {
-                        Ok(next) => v = next,
-                        Err(e) => {
-                            r = Err(e);
-                            break;
-                        }
-                    }
+                    v = self.call(st, Some(Slot { value: v, span, label: label.clone() }), Some(base.clone()))?;
+                    label = clip(&format!("{label} | {}", st.label(None)), 48);
+                    span = st.span;
                 }
-                self.bases.pop();
-                r?;
                 v
             }
             Expr::Bin { op, span, lhs, rhs } => {
@@ -309,45 +378,65 @@ impl Ctx<'_> {
                 self.count_op(*span)?;
                 match v {
                     Value::Mask(m) => {
-                        self.reserve(mask_bytes(&m), *span, "'~'", &[])?;
-                        Value::Mask(Arc::new(m.not()))
+                        self.reserve(mask_bytes(&m.v), *span, "'~'")?;
+                        Value::Mask(self.hold_mask(Arc::new(m.v.not())))
                     }
-                    Value::Shape(s) => Value::Shape(Arc::new(move |w, h| Ok(s(w, h)?.not()))),
+                    Value::Shape(s) => Value::Shape(Shape { inverted: !s.inverted, ..s }),
                     v => return Err(Error::script(*span, format!("'~' needs a mask, got {}", v.type_name()))),
                 }
             }
         })
     }
 
-    fn count_op(&mut self, span: Span) -> Result<(), Error> {
+    fn unknown_name(&self, name: &str, span: Span) -> Error {
+        if let Some(op) = OPS.iter().find(|o| o.name == name) {
+            return Error::script(span, format!("'{name}' is an op; call it: {}", op.usage()));
+        }
+        let hint = did_you_mean(name, self.vars.keys().map(String::as_str));
+        let mut known: Vec<String> = self.vars.keys().take(20).map(|k| clip(k, 24)).collect();
+        if self.vars.len() > 20 {
+            known.push(format!("and {} more", self.vars.len() - 20));
+        }
+        let known = if known.is_empty() { "none yet".to_string() } else { known.join(" ") };
+        Error::script(span, format!("unknown name '{}'. {hint}defined: {known}", clip(name, 40)))
+    }
+
+    pub(crate) fn count_op(&mut self, span: Span) -> Result<(), Error> {
         self.ops_run += 1;
         if self.ops_run > self.limits.max_ops {
-            return Err(Error::script(span, format!("more than {} op calls (limit max_ops)", self.limits.max_ops)));
+            return Err(Error::script(
+                span,
+                format!("more than {} ops and operators (limit max_ops)", self.limits.max_ops),
+            ));
         }
         Ok(())
     }
 
     fn binary(&mut self, op: BinOp, span: Span, l: Value, r: Value) -> Result<Value, Error> {
-        let f = move |a: &Mask, b: &Mask| match op {
-            BinOp::And => a.and(b),
-            BinOp::Or => a.or(b),
-            BinOp::Minus => a.minus(b),
-        };
         let sym = op.symbol();
+        let what = format!("'{sym}'");
+        let size_err = |r: String| Error::script(span, format!("'{sym}': {r}"));
         let (a, b) = match (l, r) {
-            (Value::Shape(a), Value::Shape(b)) => {
-                return Ok(Value::Shape(Arc::new(move |w, h| Ok(f(&a(w, h)?, &b(w, h)?)))));
-            }
+            (Value::Mask(a), Value::Mask(b)) => (a, b),
             (Value::Mask(a), Value::Shape(s)) => {
-                self.reserve(mask_bytes(&a), span, &format!("'{sym}'"), &[])?;
-                let b = Arc::new(s(a.width(), a.height())?);
-                (a, b)
+                self.reserve(mask_bytes(&a.v), span, &what)?;
+                let b = s.resolve(a.v.width(), a.v.height()).map_err(size_err)?;
+                (a, self.hold_mask(Arc::new(b)))
             }
             (Value::Shape(s), Value::Mask(b)) => {
-                self.reserve(mask_bytes(&b), span, &format!("'{sym}'"), &[])?;
-                (Arc::new(s(b.width(), b.height())?), b)
+                self.reserve(mask_bytes(&b.v), span, &what)?;
+                let a = s.resolve(b.v.width(), b.v.height()).map_err(size_err)?;
+                (self.hold_mask(Arc::new(a)), b)
             }
-            (Value::Mask(a), Value::Mask(b)) => (a, b),
+            (Value::Shape(_), Value::Shape(_)) => {
+                return Err(Error::script(
+                    span,
+                    format!(
+                        "'{sym}' between two masks without a size (bbox/all); give one a size first, \
+                         e.g. bbox(...) & all(img)"
+                    ),
+                ));
+            }
             (l, r) => {
                 return Err(Error::script(
                     span,
@@ -355,45 +444,53 @@ impl Ctx<'_> {
                 ));
             }
         };
-        if (a.width(), a.height()) != (b.width(), b.height()) {
+        let (am, bm) = (&a.v, &b.v);
+        if (am.width(), am.height()) != (bm.width(), bm.height()) {
             return Err(Error::script(
                 span,
                 format!(
                     "'{sym}' needs masks of the same size, got {}x{} and {}x{}",
-                    a.width(),
-                    a.height(),
-                    b.width(),
-                    b.height()
+                    am.width(),
+                    am.height(),
+                    bm.width(),
+                    bm.height()
                 ),
             ));
         }
-        self.reserve(mask_bytes(&a), span, &format!("'{sym}'"), &[Value::Mask(b.clone())])?;
-        Ok(Value::Mask(Arc::new(f(&a, &b))))
+        self.reserve(mask_bytes(am), span, &what)?;
+        let out = match op {
+            BinOp::And => am.and(bm),
+            BinOp::Or => am.or(bm),
+            BinOp::Minus => am.minus(bm),
+        };
+        Ok(Value::Mask(self.hold_mask(Arc::new(out))))
     }
 
-    fn call(&mut self, c: &Call, prefix: Option<Slot>) -> Result<Value, Error> {
+    fn call(&mut self, c: &Call, input: Option<Slot>, base: Option<Value>) -> Result<Value, Error> {
         let op = OPS.iter().find(|o| o.name == c.name).ok_or_else(|| {
             let names: Vec<&str> = OPS.iter().map(|o| o.name).collect();
             let hint = did_you_mean(&c.name, names.iter().copied());
             let help =
                 if hint.is_empty() { format!("valid: {}", names.join(" ")) } else { hint.trim_end().to_string() };
-            Error::script(c.span, format!("unknown op '{}'. {help}", c.name))
+            Error::script(c.span, format!("unknown op '{}'. {help}", clip(&c.name, 40)))
         })?;
         self.count_op(c.span)?;
-        let mut args = self.bind(op, c.span, prefix, &c.args)?;
-        args.label = c.label();
+        let label = c.label(input.as_ref().map(|s| s.label.as_str()));
+        let mut args = self.bind(op, c.span, input, &c.args)?;
+        args.label = label;
+        args.base = base;
         (op.run)(self, &args)
     }
 
-    /// Matches the pipe value, positional and named arguments to the op's parameters.
-    fn bind(&mut self, op: &Op, span: Span, prefix: Option<Slot>, args: &[Arg]) -> Result<Args, Error> {
+    /// Matches the piped-in value, positional and named arguments to the op's parameters.
+    fn bind(&mut self, op: &Op, span: Span, input: Option<Slot>, args: &[Arg]) -> Result<Args, Error> {
         let names: Vec<&str> = op.params.iter().map(|p| p.0).collect();
-        let sig = format!("{}({})", op.name, op.params.iter().map(|p| p.sig()).collect::<Vec<_>>().join(", "));
+        let sig = op.usage();
         let mut slots: Vec<Option<Slot>> = vec![None; op.params.len()];
         let mut rest = Vec::new();
         let rest_at = op.params.iter().position(|p| p.1 == ParamDefault::Rest);
         let mut pos = 0;
-        if let Some(p) = prefix {
+        if let Some(p) = input {
             if op.params.is_empty() {
                 return Err(Error::script(span, format!("{} takes no input; it cannot follow '|'", op.name)));
             }
@@ -407,25 +504,32 @@ impl Ctx<'_> {
         for a in args {
             let at = a.value.span();
             let idx = match &a.name {
-                None if Some(pos) == rest_at || rest_at.is_some_and(|r| pos > r) => None,
+                None if Some(pos) == rest_at => None,
                 None if pos < op.params.len() => {
                     pos += 1;
                     Some(pos - 1)
                 }
                 None => return Err(Error::script(at, format!("too many arguments; usage: {sig}"))),
-                Some((n, s)) => {
-                    let i = names.iter().position(|p| p == n).filter(|&i| Some(i) != rest_at).ok_or_else(|| {
-                        Error::script(
+                Some((n, s)) => match names.iter().position(|p| p == n) {
+                    Some(i) if Some(i) == rest_at => {
+                        return Err(Error::script(
+                            *s,
+                            format!("{}: '{n}' are given by position, not by name; usage: {sig}", op.name),
+                        ));
+                    }
+                    Some(i) => Some(i),
+                    None => {
+                        return Err(Error::script(
                             *s,
                             format!(
-                                "{}: unknown argument '{n}'. {}usage: {sig}",
+                                "{}: unknown argument '{}'. {}usage: {sig}",
                                 op.name,
+                                clip(n, 40),
                                 did_you_mean(n, names.iter().copied())
                             ),
-                        )
-                    })?;
-                    Some(i)
-                }
+                        ));
+                    }
+                },
             };
             let value = self.eval(&a.value)?;
             let slot = Slot { value, span: at, label: a.value.label() };
@@ -447,43 +551,11 @@ impl Ctx<'_> {
                         ));
                     }
                     ParamDefault::Int(n) => slots[i] = Some(Slot { value: Value::Int(n), span, label: n.to_string() }),
-                    ParamDefault::Opt(_) | ParamDefault::Rest => {}
+                    ParamDefault::Opt | ParamDefault::Rest => {}
                 }
             }
         }
-        Ok(Args { span, op: op.name, label: String::new(), slots, rest })
-    }
-
-    /// Refuses an allocation of `new_bytes` (output plus scratch space) if the eval would then
-    /// hold more than `max_eval_bytes`: images and masks in variables, pipe baselines and
-    /// `extra` (each counted once), plus encoded outputs waiting to be written.
-    // ponytail: O(vars) scan per allocation; fine for scripts, track a running total if it shows up in profiles.
-    pub(crate) fn reserve(&self, new_bytes: u64, span: Span, what: &str, extra: &[Value]) -> Result<(), Error> {
-        let mut seen: Vec<*const ()> = Vec::new();
-        let mut live = new_bytes;
-        for v in self.vars.values().chain(&self.bases).chain(extra) {
-            let (ptr, bytes) = match v {
-                Value::Image(img) => (Rc::as_ptr(img).cast::<()>(), img.as_rgba8().len() as u64),
-                Value::Mask(m) => (Arc::as_ptr(m).cast::<()>(), mask_bytes(m)),
-                _ => continue,
-            };
-            if !seen.contains(&ptr) {
-                seen.push(ptr);
-                live += bytes;
-            }
-        }
-        live += self.pending.iter().map(|p| p.bytes.len() as u64).sum::<u64>();
-        if live > self.limits.max_eval_bytes {
-            return Err(Error::script(
-                span,
-                format!(
-                    "{what}: this eval would hold {live} bytes of images; max is {} (limit max_eval_bytes). \
-                     split the work into several evals",
-                    self.limits.max_eval_bytes
-                ),
-            ));
-        }
-        Ok(())
+        Ok(Args { span, op: op.name, label: String::new(), slots, rest, base: None })
     }
 
     /// The comparison key of a would-be write target: canonical location, lower-cased.

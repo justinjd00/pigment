@@ -66,39 +66,59 @@ impl Expr {
         }
     }
 
-    /// Short source-like text for reports, e.g. `bbox(0, 4, 2, 2)` or `face`.
+    /// Short source-like text for reports, e.g. `bbox(0, 4, 2, 2)` or `m & (n + m)`.
     pub fn label(&self) -> String {
+        crate::clip(&self.text(0), 48)
+    }
+
+    /// Binding strength: 0 pipe, 1 `+ -`, 2 `&`, 3 `~`, 4 atoms and calls.
+    fn prec(&self) -> u8 {
+        match self {
+            Expr::Pipe { .. } => 0,
+            Expr::Bin { op: BinOp::And, .. } => 2,
+            Expr::Bin { .. } => 1,
+            Expr::Not { .. } => 3,
+            _ => 4,
+        }
+    }
+
+    /// Source text, in parentheses if it binds looser than `min`.
+    fn text(&self, min: u8) -> String {
         let s = match self {
             Expr::Int(n, _) => n.to_string(),
-            Expr::Str(s, _) => format!("{s:?}"),
+            Expr::Str(s, _) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
             Expr::Color(c, _) => color_text(*c),
             Expr::Var(n, _) => n.clone(),
-            Expr::Call(c) => c.label(),
+            Expr::Call(c) => c.label(None),
             Expr::Pipe { head, stages } => {
-                let mut s = head.label();
+                let mut s = head.text(1);
                 for st in stages {
-                    s += &format!(" | {}", st.label());
+                    s += &format!(" | {}", st.label(None));
                 }
                 s
             }
-            Expr::Bin { op, lhs, rhs, .. } => format!("{} {} {}", lhs.label(), op.symbol(), rhs.label()),
-            Expr::Not { inner, .. } => format!("~{}", inner.label()),
+            Expr::Bin { op, lhs, rhs, .. } => {
+                let p = self.prec();
+                format!("{} {} {}", lhs.text(p), op.symbol(), rhs.text(p + 1))
+            }
+            Expr::Not { inner, .. } => format!("~{}", inner.text(3)),
         };
-        if s.chars().count() > 48 { s.chars().take(45).collect::<String>() + "..." } else { s }
+        if self.prec() < min { format!("({s})") } else { s }
     }
 }
 
 impl Call {
-    pub fn label(&self) -> String {
-        let args: Vec<String> = self
-            .args
-            .iter()
-            .map(|a| match &a.name {
-                Some((n, _)) => format!("{n}={}", a.value.label()),
-                None => a.value.label(),
-            })
+    /// The call as written; `input` is the text of a value piped into it.
+    pub fn label(&self, input: Option<&str>) -> String {
+        let args: Vec<String> = input
+            .map(str::to_string)
+            .into_iter()
+            .chain(self.args.iter().map(|a| match &a.name {
+                Some((n, _)) => format!("{n}={}", a.value.text(0)),
+                None => a.value.text(0),
+            }))
             .collect();
-        format!("{}({})", self.name, args.join(", "))
+        crate::clip(&format!("{}({})", self.name, args.join(", ")), 64)
     }
 }
 

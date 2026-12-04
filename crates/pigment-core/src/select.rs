@@ -28,8 +28,10 @@ pub fn flood(img: &Image, x: u32, y: u32, tol: u8, conn8: bool) -> Mask {
     let mut out = vec![false; px.len()];
     let start = y * w + x;
     out[start as usize] = true;
-    // Marked when pushed, so the stack never holds more than one entry per pixel.
-    let mut stack = vec![start];
+    // Marked when pushed, so the stack never holds more than one entry per pixel; allocated
+    // once at that size so it never reallocates (callers budget 4 bytes per pixel).
+    let mut stack = Vec::with_capacity(px.len());
+    stack.push(start);
     while let Some(i) = stack.pop() {
         for_neighbours(i, w, h, conn8, |j| {
             if !out[j] && cheb(&px[j], &seed, 4) <= tol {
@@ -55,7 +57,9 @@ pub fn lines(img: &Image, dark: u8, soft: u8) -> Mask {
     let soft = soft.max(dark);
     let l: Vec<u8> = img.as_rgba8().as_chunks::<4>().0.iter().map(|p| luma(*p)).collect();
     let mut out: Vec<bool> = l.iter().map(|&v| v <= dark).collect();
-    let mut stack: Vec<u32> = (0..l.len() as u32).filter(|&i| out[i as usize]).collect();
+    // Every pixel is pushed at most once, so this never reallocates.
+    let mut stack: Vec<u32> = Vec::with_capacity(l.len());
+    stack.extend((0..l.len() as u32).filter(|&i| out[i as usize]));
     while let Some(i) = stack.pop() {
         for_neighbours(i, w, h, true, |j| {
             if !out[j] && l[j] <= soft {

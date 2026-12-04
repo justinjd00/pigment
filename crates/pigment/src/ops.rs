@@ -1,6 +1,6 @@
 //! The op table: every function a script can call.
 
-use crate::eval::{Args, Ctx, Named, Shape, Slot, Value, is_op, mask_bytes};
+use crate::eval::{Args, Ctx, ImageV, MaskV, Pending, Shape, Slot, Value, is_op, mask_bytes};
 use crate::{Error, ErrorKind};
 use pigment_core::{Image, Mask, Rect, check, edit, select};
 use pigment_io::normalize_path;
@@ -13,8 +13,8 @@ pub(crate) enum ParamDefault {
     Req,
     /// An int with this default.
     Int(i64),
-    /// May be left out; the text says what that means.
-    Opt(&'static str),
+    /// May be left out.
+    Opt,
     /// Takes every remaining positional argument (at least zero).
     Rest,
 }
@@ -22,11 +22,11 @@ pub(crate) enum ParamDefault {
 pub(crate) struct Param(pub &'static str, pub ParamDefault);
 
 impl Param {
-    pub(crate) fn sig(&self) -> String {
+    fn sig(&self) -> String {
         match self.1 {
             ParamDefault::Req => self.0.to_string(),
             ParamDefault::Int(n) => format!("{}={n}", self.0),
-            ParamDefault::Opt(what) => format!("{}={what}", self.0),
+            ParamDefault::Opt => format!("[{}]", self.0),
             ParamDefault::Rest => format!("{}...", self.0),
         }
     }
@@ -38,6 +38,13 @@ pub(crate) struct Op {
     pub run: fn(&mut Ctx, &Args) -> Result<Value, Error>,
 }
 
+impl Op {
+    /// `name(param, param=default, [optional], rest...)`
+    pub(crate) fn usage(&self) -> String {
+        format!("{}({})", self.name, self.params.iter().map(Param::sig).collect::<Vec<_>>().join(", "))
+    }
+}
+
 use ParamDefault::{Int, Opt, Req, Rest};
 
 const fn p(name: &'static str, d: ParamDefault) -> Param {
@@ -45,15 +52,15 @@ const fn p(name: &'static str, d: ParamDefault) -> Param {
 }
 
 pub(crate) const OPS: &[Op] = &[
-    Op { name: "all", params: &[], run: op_all },
+    Op { name: "all", params: &[p("img", Opt)], run: op_all },
     Op { name: "alpha", params: &[p("img", Req), p("min", Int(1)), p("max", Int(255))], run: op_alpha },
     Op { name: "bbox", params: &[p("x", Req), p("y", Req), p("w", Req), p("h", Req)], run: op_bbox },
     Op { name: "changed_max", params: &[p("n", Req)], run: op_changed_max },
-    Op { name: "check", params: &[p("img", Req), p("checks", Rest), p("base", Opt("pipe head"))], run: op_check },
+    Op { name: "check", params: &[p("img", Req), p("checks", Rest), p("base", Opt)], run: op_check },
     Op { name: "color", params: &[p("img", Req), p("color", Req), p("tol", Int(0))], run: op_color },
     Op {
         name: "components",
-        params: &[p("mask", Req), p("min", Int(1)), p("max", Opt("none")), p("conn", Int(8))],
+        params: &[p("mask", Req), p("min", Int(1)), p("max", Opt), p("conn", Int(8))],
         run: op_components,
     },
     Op { name: "crop", params: &[p("img", Req), p("x", Req), p("y", Req), p("w", Req), p("h", Req)], run: op_crop },
@@ -69,7 +76,7 @@ pub(crate) const OPS: &[Op] = &[
     Op { name: "no_new_colors", params: &[], run: op_no_new_colors },
     Op { name: "palette", params: &[p("colors", Rest)], run: op_palette },
     Op { name: "palette_in", params: &[p("mask", Req), p("palette", Req), p("tol", Int(0))], run: op_palette_in },
-    Op { name: "palette_map", params: &[p("img", Req), p("palette", Req), p("mask", Opt("all"))], run: op_palette_map },
+    Op { name: "palette_map", params: &[p("img", Req), p("palette", Req), p("mask", Opt)], run: op_palette_map },
     Op { name: "recolor", params: &[p("img", Req), p("mask", Req), p("to", Req)], run: op_recolor },
     Op { name: "save", params: &[p("img", Req), p("path", Req)], run: op_save },
     Op { name: "shrink", params: &[p("mask", Req), p("n", Int(1))], run: op_shrink },
@@ -80,6 +87,9 @@ pub(crate) const OPS: &[Op] = &[
 /// Largest grow/shrink radius: no image side is longer.
 const MAX_RADIUS: i64 = 32_768;
 
+/// Most colours in one palette (keeps palette ops linear in the image size).
+const MAX_PALETTE: usize = 256;
+
 impl Args {
     fn slot(&self, i: usize) -> &Slot {
         self.slots[i].as_ref().expect("binding fills required and defaulted parameters")
@@ -89,14 +99,14 @@ impl Args {
         Error::script(s.span, format!("{}: {name} must be {want}, got {}", self.op, s.value.type_name()))
     }
 
-    fn image_of(&self, s: &Slot, name: &str) -> Result<Rc<Image>, Error> {
+    fn image_of(&self, s: &Slot, name: &str) -> Result<ImageV, Error> {
         match &s.value {
             Value::Image(img) => Ok(img.clone()),
             _ => Err(self.type_err(s, name, "image")),
         }
     }
 
-    fn image(&self, i: usize, name: &str) -> Result<Rc<Image>, Error> {
+    fn image(&self, i: usize, name: &str) -> Result<ImageV, Error> {
         self.image_of(self.slot(i), name)
     }
 
@@ -126,6 +136,14 @@ impl Args {
             Value::Int(n) => Err(Error::script(s.span, format!("{}: conn must be 4 or 8, got {n}", self.op))),
             _ => Err(self.type_err(s, "conn", "int")),
         }
+    }
+
+    /// `lo` <= `hi`, for parameters that form a range.
+    fn ordered(&self, i: usize, lo: (&str, u64), hi: (&str, u64)) -> Result<(), Error> {
+        if lo.1 <= hi.1 {
+            return Ok(());
+        }
+        Err(Error::script(self.slot(i).span, format!("{}: {}={} must be <= {}={}", self.op, lo.0, lo.1, hi.0, hi.1)))
     }
 
     fn str(&self, i: usize, name: &str) -> Result<&str, Error> {
@@ -161,13 +179,8 @@ impl Args {
         }
     }
 
-    /// Every value bound to this call, for the memory budget.
-    fn values(&self) -> Vec<Value> {
-        self.slots.iter().flatten().chain(&self.rest).map(|s| s.value.clone()).collect()
-    }
-
     fn reserve(&self, ctx: &Ctx, bytes: u64) -> Result<(), Error> {
-        ctx.reserve(bytes, self.span, self.op, &self.values())
+        ctx.reserve(bytes, self.span, self.op)
     }
 
     fn line(&self) -> u32 {
@@ -176,16 +189,17 @@ impl Args {
 }
 
 /// The mask in `s` at `w` x `h`: a sized mask must have that size; a shape is sized to it.
-fn resolve(ctx: &Ctx, a: &Args, s: &Slot, w: u32, h: u32) -> Result<Arc<Mask>, Error> {
+fn resolve(ctx: &Ctx, a: &Args, s: &Slot, w: u32, h: u32) -> Result<MaskV, Error> {
     match &s.value {
-        Value::Mask(m) if (m.width(), m.height()) == (w, h) => Ok(m.clone()),
+        Value::Mask(m) if (m.v.width(), m.v.height()) == (w, h) => Ok(m.clone()),
         Value::Mask(m) => Err(Error::script(
             s.span,
-            format!("{}: mask is {}x{} but the image is {w}x{h}", a.op, m.width(), m.height()),
+            format!("{}: mask is {}x{} but the image is {w}x{h}", a.op, m.v.width(), m.v.height()),
         )),
-        Value::Shape(f) => {
+        Value::Shape(shape) => {
             a.reserve(ctx, u64::from(w) * u64::from(h))?;
-            Ok(Arc::new(f(w, h)?))
+            let m = shape.resolve(w, h).map_err(|e| Error::script(s.span, format!("{}: {e}", a.op)))?;
+            Ok(ctx.hold_mask(Arc::new(m)))
         }
         _ => Err(a.type_err(s, "mask", "mask")),
     }
@@ -217,30 +231,37 @@ fn changed_text(base: &Image, out: &Image) -> String {
 /// A selector result: one report line, the mask as the value.
 fn selected(ctx: &mut Ctx, a: &Args, detail: &str, m: Mask) -> Value {
     ctx.lines.push(format!("l{} {}{detail} -> {}", a.line(), a.op, summary(&m)));
-    Value::Mask(Arc::new(m))
+    Value::Mask(ctx.hold_mask(Arc::new(m)))
 }
 
-/// Applies `f` to a mask argument: now for a sized mask (`scratch` bytes per pixel, report
-/// line), later for a shape.
-fn map_mask(
-    ctx: &mut Ctx,
-    a: &Args,
-    detail: &str,
-    scratch: u64,
-    f: impl Fn(&Mask) -> Mask + Send + Sync + 'static,
-) -> Result<Value, Error> {
+/// Applies `f` to the sized mask in argument 0, with `scratch` bytes per pixel of work space
+/// on top of the result.
+fn map_mask(ctx: &mut Ctx, a: &Args, detail: &str, scratch: u64, f: impl Fn(&Mask) -> Mask) -> Result<Value, Error> {
     match &a.mask_slot(0)?.value {
-        Value::Shape(s) => {
-            let s = s.clone();
-            Ok(Value::Shape(Arc::new(move |w, h| Ok(f(&s(w, h)?)))))
-        }
         Value::Mask(m) => {
-            a.reserve(ctx, mask_bytes(m) * scratch)?;
-            let out = f(m);
+            a.reserve(ctx, mask_bytes(&m.v) * (1 + scratch))?;
+            let out = f(&m.v);
             Ok(selected(ctx, a, detail, out))
         }
-        _ => unreachable!("mask_slot checks the type"),
+        _ => Err(Error::script(
+            a.slot(0).span,
+            format!(
+                "{}: needs a mask with a size; bbox() and all() take theirs from an image: bbox(...) & all(img)",
+                a.op
+            ),
+        )),
     }
+}
+
+/// " name=value" for each parameter that differs from its default.
+fn non_default(a: &Args, params: &[(usize, &str, i64)]) -> String {
+    params
+        .iter()
+        .filter_map(|&(i, name, def)| match a.slot(i).value {
+            Value::Int(n) if n != def => Some(format!(" {name}={n}")),
+            _ => None,
+        })
+        .collect()
 }
 
 fn op_load(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
@@ -253,7 +274,7 @@ fn op_load(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
             at,
             format!(
                 "{path} is saved at l{} of this eval and not written yet; use that image's variable instead",
-                p.line
+                p.span.line
             ),
         ));
     }
@@ -265,19 +286,19 @@ fn op_load(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     }
     let img = pigment_io::decode(&bytes, ctx.limits).map_err(|e| Error::io(at, format!("{path}: {e}")))?;
     ctx.lines.push(format!("l{} load {path} {}x{}", a.line(), img.width(), img.height()));
-    Ok(Value::Image(Rc::new(img)))
+    Ok(Value::Image(ctx.hold_image(img)))
 }
 
 fn op_crop(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
     let r = Rect { x: a.u32(1, "x")?, y: a.u32(2, "y")?, w: a.u32(3, "w")?, h: a.u32(4, "h")? };
     // Bounds are checked by crop; reserve only what a valid crop can allocate.
-    if r.w <= img.width() && r.h <= img.height() {
+    if r.w <= img.v.width() && r.h <= img.v.height() {
         a.reserve(ctx, rgba_bytes(r.w, r.h))?;
     }
-    let out = img.crop(r).map_err(|e| Error::script(a.span, e))?;
-    ctx.lines.push(format!("l{} crop {}x{} -> {r}", a.line(), img.width(), img.height()));
-    Ok(Value::Image(Rc::new(out)))
+    let out = img.v.crop(r).map_err(|e| Error::script(a.span, e))?;
+    ctx.lines.push(format!("l{} crop {}x{} -> {r}", a.line(), img.v.width(), img.v.height()));
+    Ok(Value::Image(ctx.hold_image(out)))
 }
 
 fn op_save(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
@@ -288,53 +309,54 @@ fn op_save(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let key = ctx.target_key(&path).map_err(|e| Error::io(at, e))?;
     for p in &ctx.pending {
         if p.key == key {
-            return Err(Error::script(at, format!("{path} is already saved at l{}; save each file once", p.line)));
+            return Err(Error::script(at, format!("{path} is already saved at l{}; save each file once", p.span.line)));
         }
         if p.key.starts_with(&key) || key.starts_with(&p.key) {
             let (file, dir) = if key.starts_with(&p.key) { (&p.path, &path) } else { (&path, &p.path) };
             return Err(Error::script(at, format!("{dir} needs {file} to be a directory, but it is saved as a file")));
         }
     }
-    let bytes = pigment_io::encode_for_path(&path, &img).map_err(|e| Error::io(at, e))?;
+    let bytes = pigment_io::encode_for_path(&path, &img.v).map_err(|e| Error::io(at, e))?;
     a.reserve(ctx, bytes.len() as u64)?;
-    ctx.pending.push(crate::eval::Pending { path, key, line: a.line(), bytes, w: img.width(), h: img.height() });
+    let bytes = ctx.hold_bytes(bytes);
+    ctx.pending.push(Pending { path, key, span: at, bytes, w: img.v.width(), h: img.v.height() });
     Ok(Value::Image(img))
 }
 
 fn op_color(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let (img, c, tol) = (a.image(0, "img")?, a.color(1, "color")?, a.u8(2, "tol")?);
-    a.reserve(ctx, pixels(&img))?;
-    let tol_text = if tol > 0 { format!(" tol={tol}") } else { String::new() };
-    let detail = format!(" {}{tol_text}", crate::parse::color_text(c));
-    Ok(selected(ctx, a, &detail, select::color(&img, c, tol)))
+    a.reserve(ctx, pixels(&img.v))?;
+    let detail = format!(" {}{}", crate::parse::color_text(c), non_default(a, &[(2, "tol", 0)]));
+    Ok(selected(ctx, a, &detail, select::color(&img.v, c, tol)))
 }
 
 fn op_alpha(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let (img, min, max) = (a.image(0, "img")?, a.u8(1, "min")?, a.u8(2, "max")?);
-    a.reserve(ctx, pixels(&img))?;
-    Ok(selected(ctx, a, &format!(" {min}..{max}"), select::alpha(&img, min, max)))
+    a.ordered(1, ("min", min.into()), ("max", max.into()))?;
+    a.reserve(ctx, pixels(&img.v))?;
+    Ok(selected(ctx, a, &format!(" {min}..{max}"), select::alpha(&img.v, min, max)))
 }
 
 fn op_flood(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
     let (x, y, tol, conn8) = (a.u32(1, "x")?, a.u32(2, "y")?, a.u8(3, "tol")?, a.conn8(4)?);
-    if x >= img.width() || y >= img.height() {
+    if x >= img.v.width() || y >= img.v.height() {
         return Err(Error::script(
             a.slot(1).span,
-            format!("flood: seed {x},{y} is outside the {}x{} image", img.width(), img.height()),
+            format!("flood: seed {x},{y} is outside the {}x{} image", img.v.width(), img.v.height()),
         ));
     }
-    a.reserve(ctx, pixels(&img) * 5)?; // mask + work stack (4 bytes per pixel at most)
-    Ok(selected(ctx, a, &format!(" {x},{y}"), select::flood(&img, x, y, tol, conn8)))
+    a.reserve(ctx, pixels(&img.v) * 5)?; // mask + work stack (4 bytes per pixel, allocated once)
+    let detail = format!(" {x},{y}{}", non_default(a, &[(3, "tol", 0), (4, "conn", 4)]));
+    Ok(selected(ctx, a, &detail, select::flood(&img.v, x, y, tol, conn8)))
 }
 
 fn op_lines(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let (img, dark, soft) = (a.image(0, "img")?, a.u8(1, "dark")?, a.u8(2, "soft")?);
-    if soft < dark {
-        return Err(Error::script(a.slot(2).span, format!("lines: soft={soft} must be >= dark={dark}")));
-    }
-    a.reserve(ctx, pixels(&img) * 6)?; // lightness + mask + work stack
-    Ok(selected(ctx, a, "", select::lines(&img, dark, soft)))
+    a.ordered(2, ("dark", dark.into()), ("soft", soft.into()))?;
+    a.reserve(ctx, pixels(&img.v) * 6)?; // lightness + mask + work stack
+    let detail = non_default(a, &[(1, "dark", 96), (2, "soft", 160)]);
+    Ok(selected(ctx, a, &detail, select::lines(&img.v, dark, soft)))
 }
 
 fn op_components(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
@@ -343,62 +365,78 @@ fn op_components(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
         Some(_) => a.int_in(2, "max", 0, i64::MAX)? as u64,
         None => u64::MAX,
     };
+    a.ordered(1, ("min", min), ("max", max))?;
     let conn8 = a.conn8(3)?;
-    // mask + seen + work stack + one part (4 bytes per pixel each at most)
-    map_mask(ctx, a, "", 10, move |m| m.components(min, max, conn8))
+    let mut detail = non_default(a, &[(1, "min", 1), (3, "conn", 8)]);
+    if max != u64::MAX {
+        detail += &format!(" max={max}");
+    }
+    // seen + work stack + one part (4 bytes per pixel each, allocated once)
+    map_mask(ctx, a, &detail, 9, move |m| m.components(min, max, conn8))
 }
 
 fn op_grow(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let n = a.int_in(1, "n", 0, MAX_RADIUS)? as u32;
-    map_mask(ctx, a, &format!(" {n}"), 3, move |m| m.grow(n))
+    map_mask(ctx, a, &format!(" {n}"), 2, move |m| m.grow(n))
 }
 
 fn op_shrink(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let n = a.int_in(1, "n", 0, MAX_RADIUS)? as u32;
-    map_mask(ctx, a, &format!(" {n}"), 5, move |m| m.shrink(n))
+    map_mask(ctx, a, &format!(" {n}"), 4, move |m| m.shrink(n))
 }
 
 fn op_bbox(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let r = Rect { x: a.u32(0, "x")?, y: a.u32(1, "y")?, w: a.u32(2, "w")?, h: a.u32(3, "h")? };
-    let span = a.span;
-    let shape: Shape = Arc::new(move |w, h| Mask::from_rect(w, h, r).map_err(|e| Error::script(span, e)));
-    Ok(Value::Shape(shape))
+    Ok(Value::Shape(Shape { rect: Some(r), inverted: false }))
 }
 
-fn op_all(_: &mut Ctx, _: &Args) -> Result<Value, Error> {
-    Ok(Value::Shape(Arc::new(|w, h| Ok(Mask::full(w, h)))))
+fn op_all(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    match &a.slots[0] {
+        None => Ok(Value::Shape(Shape { rect: None, inverted: false })),
+        Some(s) => {
+            let img = a.image_of(s, "img")?;
+            a.reserve(ctx, pixels(&img.v))?;
+            Ok(Value::Mask(ctx.hold_mask(Arc::new(Mask::full(img.v.width(), img.v.height())))))
+        }
+    }
 }
 
 fn op_recolor(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
     let ms = a.mask_slot(1)?;
     let to = a.color(2, "to")?;
-    let m = resolve(ctx, a, ms, img.width(), img.height())?;
-    a.reserve(ctx, rgba_bytes(img.width(), img.height()))?;
-    let out = edit::recolor(&img, &m, [to[0], to[1], to[2]]);
-    ctx.lines.push(format!("l{} recolor {}: {}", a.line(), ms.label, changed_text(&img, &out)));
-    Ok(Value::Image(Rc::new(out)))
+    let m = resolve(ctx, a, ms, img.v.width(), img.v.height())?;
+    a.reserve(ctx, rgba_bytes(img.v.width(), img.v.height()))?;
+    let out = edit::recolor(&img.v, &m.v, [to[0], to[1], to[2]]);
+    ctx.lines.push(format!("l{} recolor {}: {}", a.line(), ms.label, changed_text(&img.v, &out)));
+    Ok(Value::Image(ctx.hold_image(out)))
 }
 
 fn op_palette_map(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
     let pal = a.palette(1)?;
-    let m = match &a.slots[2] {
-        Some(_) => resolve(ctx, a, a.mask_slot(2)?, img.width(), img.height())?,
+    let ms = match &a.slots[2] {
+        Some(_) => a.mask_slot(2)?.clone(),
         None => {
-            a.reserve(ctx, pixels(&img))?;
-            Arc::new(Mask::full(img.width(), img.height()))
+            Slot { value: Value::Shape(Shape { rect: None, inverted: false }), span: a.span, label: "all()".into() }
         }
     };
-    a.reserve(ctx, rgba_bytes(img.width(), img.height()))?;
-    let out = edit::palette_map(&img, &pal, &m);
-    ctx.lines.push(format!("l{} palette_map: {}", a.line(), changed_text(&img, &out)));
-    Ok(Value::Image(Rc::new(out)))
+    let m = resolve(ctx, a, &ms, img.v.width(), img.v.height())?;
+    a.reserve(ctx, rgba_bytes(img.v.width(), img.v.height()))?;
+    let out = edit::palette_map(&img.v, &pal, &m.v);
+    ctx.lines.push(format!("l{} palette_map: {}", a.line(), changed_text(&img.v, &out)));
+    Ok(Value::Image(ctx.hold_image(out)))
 }
 
 fn op_palette(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
     if a.rest.is_empty() {
         return Err(Error::script(a.span, "palette: give at least one colour".into()));
+    }
+    if a.rest.len() > MAX_PALETTE {
+        return Err(Error::script(
+            a.rest[MAX_PALETTE].span,
+            format!("palette: at most {MAX_PALETTE} colours, got {}", a.rest.len()),
+        ));
     }
     let mut out = Vec::new();
     for s in &a.rest {
@@ -419,21 +457,23 @@ fn op_name(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     if !valid {
         return Err(Error::script(
             at,
-            format!("name: '{n}' is not a valid name; use letters, digits and _, not starting with a digit"),
+            format!(
+                "name: '{}' is not a valid name; use letters, digits and _, not starting with a digit",
+                crate::clip(n, 40)
+            ),
         ));
     }
     if is_op(n) {
         return Err(Error::script(at, format!("name: '{n}' is an op name; pick another name")));
     }
-    let (named, what) = match &ms.value {
-        Value::Mask(m) => (Named::Mask(m.clone()), summary(m)),
-        Value::Shape(s) => (Named::Shape(s.clone()), "(sized when used)".to_string()),
-        _ => unreachable!("mask_slot checks the type"),
+    let what = match &ms.value {
+        Value::Mask(m) => summary(&m.v),
+        _ => "(sized when used)".to_string(),
     };
     let replaces = if ctx.session.has_mask(n) { " (replaces the session mask)" } else { "" };
     ctx.lines.push(format!("l{} name {n} {what}{replaces}", a.line()));
     ctx.vars.insert(n.to_string(), ms.value.clone());
-    ctx.named.insert(n.to_string(), named);
+    ctx.named.insert(n.to_string(), ms.value.clone());
     Ok(ms.value.clone())
 }
 
@@ -459,6 +499,13 @@ impl CheckSpec {
 
     fn needs_base(&self) -> bool {
         matches!(self.kind, CheckKind::UnchangedOutside(_) | CheckKind::NoNewColors | CheckKind::ChangedMax(_))
+    }
+
+    fn mask(&self) -> Option<&Slot> {
+        match &self.kind {
+            CheckKind::UnchangedOutside(m) | CheckKind::PaletteIn(m, ..) => Some(m),
+            _ => None,
+        }
     }
 }
 
@@ -488,64 +535,74 @@ fn op_changed_max(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
 
 fn op_check(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
-    let base = match &a.slots[2] {
-        Some(s) => Some(a.image_of(s, "base")?),
-        None => match ctx.bases.last() {
-            Some(Value::Image(b)) => Some(b.clone()),
-            _ => None,
+    let (base, explicit) = match &a.slots[2] {
+        Some(s) => (Some(a.image_of(s, "base")?), true),
+        None => match &a.base {
+            Some(Value::Image(b)) => (Some(b.clone()), false),
+            _ => (None, false),
         },
     };
     if a.rest.is_empty() {
         return Err(Error::script(a.span, "check: give at least one check, e.g. check(unchanged_outside(m))".into()));
     }
-    let mut specs = Vec::new();
+    // Validate every check before running any, so a usage error never hides a failure.
+    let (w, h) = (img.v.width(), img.v.height());
+    let mut plan: Vec<(Rc<CheckSpec>, Option<MaskV>)> = Vec::new();
     for s in &a.rest {
-        match &s.value {
-            Value::Check(c) => specs.push(c.clone()),
-            _ => return Err(a.type_err(s, "every check", "check")),
+        let Value::Check(c) = &s.value else {
+            return Err(a.type_err(s, "every check", "check"));
+        };
+        ctx.count_op(s.span)?;
+        if c.needs_base() {
+            match &base {
+                None => {
+                    return Err(Error::script(
+                        a.span,
+                        format!(
+                            "check: {} needs a baseline: use check in a pipe (img | ... | check(...)) or pass base=<image>",
+                            c.op()
+                        ),
+                    ));
+                }
+                Some(b) if Rc::ptr_eq(b, &img) => {
+                    let why = if explicit {
+                        "(base= is the checked image)"
+                    } else {
+                        "(nothing changed in this pipe); pass base=<the original image>"
+                    };
+                    return Err(Error::script(
+                        a.span,
+                        format!("check: {} compares the image with itself {why}", c.op()),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
+        let m = match c.mask() {
+            Some(ms) => Some(resolve(ctx, a, ms, w, h)?),
+            None => None,
+        };
+        plan.push((c.clone(), m));
     }
     let mut failures = Vec::new();
-    for c in &specs {
-        let base = match (&base, c.needs_base()) {
-            (_, false) => None,
-            (None, true) => {
-                return Err(Error::script(
-                    a.span,
-                    format!(
-                        "check: {} needs a baseline: use check in a pipe (img | ... | check(...)) or pass base=<image>",
-                        c.op()
-                    ),
-                ));
-            }
-            (Some(b), true) if Rc::ptr_eq(b, &img) => {
-                return Err(Error::script(
-                    a.span,
-                    format!(
-                        "check: {} compares the image with itself (nothing changed in this pipe); \
-                         pass base=<the original image>",
-                        c.op()
-                    ),
-                ));
-            }
-            (Some(b), true) => Some(b.clone()),
-        };
-        // Scratch: grown masks, colour lists and the colour bitset.
-        a.reserve(ctx, pixels(&img) * 6 + (2 << 20))?;
-        let (w, h) = (img.width(), img.height());
+    for (c, m) in &plan {
+        // Work space: the sorted colour list or grown masks, and the colour bitset.
+        a.reserve(ctx, pixels(&img.v) * 4 + (2 << 20))?;
+        let base = base.as_ref().map(|b| &b.v);
+        let need = || base.expect("validated above");
         let r = match &c.kind {
-            CheckKind::UnchangedOutside(m) => {
-                let base = base.as_deref().expect("needs_base");
-                if (base.width(), base.height()) == (w, h) {
-                    check::unchanged_outside(base, &img, resolve(ctx, a, m, w, h)?.as_ref())
+            CheckKind::UnchangedOutside(_) => {
+                let (b, m) = (need(), &m.as_ref().expect("resolved").v);
+                if (b.width(), b.height()) == (w, h) {
+                    check::unchanged_outside(b, &img.v, m)
                 } else {
-                    check::changed_max(base, &img, 0) // reports the size mismatch
+                    check::changed_max(b, &img.v, 0) // reports the size mismatch
                 }
             }
-            CheckKind::PaletteIn(m, pal, tol) => check::palette_in(&img, resolve(ctx, a, m, w, h)?.as_ref(), pal, *tol),
-            CheckKind::SizeEq(cw, ch) => check::size_eq(&img, *cw, *ch),
-            CheckKind::NoNewColors => check::no_new_colors(base.as_deref().expect("needs_base"), &img),
-            CheckKind::ChangedMax(n) => check::changed_max(base.as_deref().expect("needs_base"), &img, *n),
+            CheckKind::PaletteIn(_, pal, tol) => check::palette_in(&img.v, &m.as_ref().expect("resolved").v, pal, *tol),
+            CheckKind::SizeEq(cw, ch) => check::size_eq(&img.v, *cw, *ch),
+            CheckKind::NoNewColors => check::no_new_colors(need(), &img.v),
+            CheckKind::ChangedMax(n) => check::changed_max(need(), &img.v, *n),
         };
         if let Err(why) = r {
             failures.push(format!("check {} failed: {why}", c.label));
@@ -554,7 +611,7 @@ fn op_check(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     if !failures.is_empty() {
         return Err(Error::new(ErrorKind::Check, Some(a.span), failures.join("\n")));
     }
-    let names: Vec<&str> = specs.iter().map(|c| c.op()).collect();
+    let names: Vec<&str> = plan.iter().map(|(c, _)| c.op()).collect();
     ctx.lines.push(format!("l{} check ok: {}", a.line(), names.join(" ")));
     Ok(Value::Image(img))
 }

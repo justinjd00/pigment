@@ -98,3 +98,69 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
   the string, so Windows paths work without doubling. A string ending in `\` needs `\\` or `/`.
 - **Known limit:** if staging fails partway (disk full, permissions), directories created for
   earlier outputs may remain, empty. No file is left behind.
+
+## 2026-12-04 — M1
+
+- **The owner replied "weiter" to the M0 report** without corrections. The six points listed
+  there are applied as proposed (strict `#` comments, string escapes, `|` line continuation,
+  no positional after named, op names reserved, `-` before a digit is a negative number) and
+  stay open for correction.
+- **New syntax, provisional until the owner confirms:**
+  - Precedence, tightest first: `~`, `&`, `+ -`, `|`. Left-associative.
+  - `-` is always its own token; `-` directly before a number makes a negative number, so
+    `a - b`, `a -b` and `crop(-5, …)` all mean what they look like. `-name` is an error that
+    points to `~`.
+  - An operator right after a pipe stage (`a | f() & b`) is an error asking for parentheses.
+  - `check(img, checks..., base=)` and `palette(colors...)` take any number of arguments.
+  - `name(mask, "x")` also binds `x` as a variable in the current eval.
+  - `bbox(x, y, w, h)` and `all()` are size-less masks ("shapes"); they take the size of the
+    image or mask they meet and fail there if they do not fit. `~` inverts a shape. Two shapes
+    cannot be combined directly, and `grow`/`shrink`/`components` need a sized mask:
+    `bbox(...) & all(img)` gives a shape a size. (The first M1 build composed shapes as
+    closures; review showed exponential time, unbounded nesting across evals and memory outside
+    the budget, so shapes are now plain data.)
+  - `all(img)` is a full mask of the image's size. `[x]` in usage text marks an optional
+    argument.
+- **Check baseline = head of the enclosing pipe**, or `base=`. A comparing check
+  (`unchanged_outside`, `no_new_colors`, `changed_max`) whose baseline *is* the checked image
+  is an error ("compares the image with itself"), so a check on a separate statement cannot
+  pass vacuously. Outside a pipe without `base=` it is an error too.
+- **All checks of one `check()` run; every failure is listed.** A failed check is
+  `ErrorKind::Check`, exit code 3.
+- **Colour semantics.** `color()` and `flood()` tolerances are Chebyshev over RGBA, inclusive.
+  `palette_in` and `no_new_colors` compare RGB of visible pixels (alpha > 0): a fully
+  transparent pixel has no visible colour. `unchanged_outside` and `changed_max` compare all
+  four bytes. `palette_map` picks the nearest colour by squared RGB distance (first wins ties);
+  `palette_in`'s "nearest … off N" uses Chebyshev so that `tol=N` would accept it.
+- **`recolor` sets RGB and keeps each pixel's alpha.** On opaque anti-aliased line art this
+  turns soft edge pixels into solid colour. Recoloring that keeps anti-aliasing is the house
+  colour rule question for M4 and is not guessed here.
+- **`lines(img, dark=96, soft=160)`:** lightness is integer BT.601 luma blended over white by
+  alpha; pixels `<= dark` are line cores, pixels `<= soft` that connect (8-way) to a core are
+  their anti-aliased edges. Defaults reversible; a test pins that they cover the fixture's
+  ring edge and never the paper.
+- **`grow`/`shrink` use a square (Chebyshev) neighbourhood**, matching the distance in the
+  halo hint. Outside the image counts as unselected for `grow`, so `shrink` never erodes from
+  the image border.
+- **`replace` (in the plan) is dropped:** it is `recolor(img, color(img, from, tol), to)`.
+- **Strict only.** Non-strict evaluation (report failed checks but still write) arrives with
+  the MCP server's `strict` flag in M2.
+- **Sessions:** `Session::eval` keeps `name()`d masks after a fully successful eval; a failed
+  eval leaves the session unchanged. The CLI starts a fresh session per run.
+- **The memory budget counts every live value.** Each image, mask and pending output carries
+  its byte count while it is alive, wherever it is held (variables, the left side of an
+  operator, arguments, check values, named masks); dropping it gives the bytes back. Before
+  allocating, every op reserves its output plus worst-case work space (flood and component
+  stacks are allocated once at full size so they never grow). Operators, `~` and every check
+  run count toward `max_ops`. A palette has at most 256 colours.
+- **Errors stay short:** tokens, names and labels in messages are cut to a few dozen
+  characters; "unknown name" lists at most 20 names. A name that is an op says how to call it.
+- **An unknown op with a close match** says only "did you mean X?"; without one it lists all
+  ops.
+- **M1 review:** an adversarial review of the first M1 commit (5 reviewers, every finding
+  re-run by a verifier) confirmed 43 findings, many duplicates: the shape closures (time,
+  stack, memory), values outside the budget, scratch under-reserved, report labels losing
+  parentheses, the pipe baseline leaking into nested `check()` calls, error positions, and
+  long or misleading messages. All are fixed with regression tests in
+  `crates/pigment/tests/m1_hardening.rs`, except: `name()` may rebind a variable of another
+  type, and `-9223372036854775808` cannot be written (both low; left as is).

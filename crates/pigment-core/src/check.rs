@@ -73,23 +73,29 @@ pub fn unchanged_outside(base: &Image, img: &Image, mask: &Mask) -> Result<(), S
     Err(msg)
 }
 
-/// Offending colours as "#rrggbb xN<extra>", most frequent first, then by colour.
-fn colour_list(mut keys: Vec<u32>, extra: impl Fn([u8; 3]) -> String) -> (usize, String) {
+/// Offending colours as "#rrggbb xN<extra>", most frequent first, then by colour. Needs
+/// 4 bytes per offending pixel (the sorted list) and a few bytes more.
+fn colour_list(n: usize, keys: impl Iterator<Item = u32>, extra: impl Fn([u8; 3]) -> String) -> (usize, String) {
+    let mut keys: Vec<u32> = {
+        let mut v = Vec::with_capacity(n);
+        v.extend(keys);
+        v
+    };
     keys.sort_unstable();
-    let mut runs: Vec<(u64, u32)> = Vec::new();
-    for k in keys {
-        match runs.last_mut() {
-            Some((n, last)) if *last == k => *n += 1,
-            _ => runs.push((1, k)),
-        }
+    let mut top: Vec<(u64, u32)> = Vec::with_capacity(SHOW + 1);
+    let mut distinct = 0;
+    for run in keys.chunk_by(|a, b| a == b) {
+        distinct += 1;
+        top.push((run.len() as u64, run[0]));
+        top.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        top.truncate(SHOW);
     }
-    runs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut items: Vec<String> =
-        runs.iter().take(SHOW).map(|&(n, k)| format!("{} x{n}{}", hex(key_rgb(k)), extra(key_rgb(k)))).collect();
-    if runs.len() > SHOW {
+        top.iter().map(|&(n, k)| format!("{} x{n}{}", hex(key_rgb(k)), extra(key_rgb(k)))).collect();
+    if distinct > SHOW {
         items.push("...".into());
     }
-    (runs.len(), items.join(", "))
+    (distinct, items.join(", "))
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -111,7 +117,7 @@ pub fn palette_in(img: &Image, mask: &Mask, palette: &[[u8; 4]], tol: u8) -> Res
         let c = palette.iter().min_by_key(|c| cheb(&p, *c, 3)).expect("non-empty palette");
         format!(" (nearest {}, off {})", hex([c[0], c[1], c[2]]), cheb(&p, c, 3))
     };
-    let (k, list) = colour_list(bad().map(|i| rgb_key(px[i])).collect(), nearest);
+    let (k, list) = colour_list(n, bad().map(|i| rgb_key(px[i])), nearest);
     Err(format!(
         "{} outside the palette on {n} px in {}: {list}",
         plural(k, "colour"),
@@ -137,7 +143,7 @@ pub fn no_new_colors(base: &Image, img: &Image) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
-    let (k, list) = colour_list(new().map(|i| rgb_key(px[i])).collect(), |_| String::new());
+    let (k, list) = colour_list(n, new().map(|i| rgb_key(px[i])), |_| String::new());
     Err(format!("{} on {n} px in {}: {list}", plural(k, "new colour"), bbox_text(bbox_of(img.width(), new()))))
 }
 

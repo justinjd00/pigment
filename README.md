@@ -8,28 +8,45 @@ by meaning, edit them, and state contracts ("nothing outside this mask changed")
 engine checks. If a check fails, the whole script is rolled back and nothing is written.
 Every run returns a short text report sized for an agent's context window.
 
-> **Status: M0 of 6.** Today Pigment can `load`, `crop` and `save` PNGs through a sandbox,
-> with exact error messages and a compact report. Masks, recolor, checks and rollback (M1),
-> more formats and ops (M1b), the MCP server (M2) and benchmarks (M3) are next. See
-> [MILESTONES.md](MILESTONES.md). Nothing below claims more than the tests prove.
+> **Status: M1 of 6.** Pigment can load, crop and save PNGs through a sandbox, select pixels
+> by meaning (colour, alpha, flood region, line art, rectangles), combine masks, recolor and
+> palette-map, and check contracts with strict rollback. More formats and ops (M1b), the MCP
+> server (M2) and benchmarks (M3) are next. See [MILESTONES.md](MILESTONES.md). Nothing below
+> claims more than the tests prove.
 
 ## Example
 
 ```text
-# cut the face out of a page
+# M1: recolor the eyes and mouth of the line-art face; prove nothing else moved.
 page = load("lines.png")
-page | crop(24, 24, 48, 48) | save("out/face.png")
+features = lines(page) & bbox(28, 30, 40, 40) | name("features")
+house = palette(#7a3b2e, #ffffff, #000000)
+page | recolor(features, to=#7a3b2e)
+     | check(unchanged_outside(features), palette_in(features, house))
+     | save("out/face_recolored.png")
 ```
 
 ```console
-$ pigment eval face.pig --root ./pages
+$ pigment eval m1_recolor.pig --root ./pages
 ok
  l2 load lines.png 96x96
- l3 crop 96x96 -> 24,24,48,48
- wrote out/face.png 48x48
+ l3 lines -> 912 px in 10,10,76,76
+ l3 name features 164 px in 32,36,32,28
+ l5 recolor features: 164 px changed in 32,36,32,28
+ l6 check ok: unchanged_outside palette_in
+ wrote out/face_recolored.png 96x96
 ```
 
-Errors point at the line and column and suggest a fix:
+When a contract breaks, the script is rolled back and the report shows where and why
+(exit code 3):
+
+```text
+error l4 c8: check unchanged_outside(eyes) failed: 16 px changed outside the mask in 32,36,32,8, first 8: 34,36 37,36 58,36 61,36 32,38 39,38 56,38 63,38
+  hint: all of them are within 1 px of the mask (anti-aliasing halo?); try grow(1)
+(nothing written)
+```
+
+Other errors point at the line and column and suggest a fix:
 
 ```text
 error l2 c8: unknown op 'crp'. did you mean crop?
@@ -50,16 +67,42 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
 | 0 | ok, files written |
 | 1 | script or I/O error; the last line says `(nothing written)`, or `(partial write: …)` if renaming finished files into place failed partway |
 | 2 | usage error |
+| 3 | a check failed; nothing written |
 
-## Language (M0 subset)
+## Language
 
 - Statements: `name = expr` or `expr`, one per line. A line starting with `|` continues the
   previous pipe; newlines inside `( )` are ignored.
-- `a | f(b, c)` is `f(a, b, c)`. Arguments are positional or named (`crop(img, x=0, ...)`).
-- Values: integers, `"strings"`, `#rrggbb[aa]` colours, images. In strings `\"` and `\\` are
-  escapes; any other `\` is kept, so `"C:\pages\p07.png"` works as written.
+- `a | f(b, c)` calls `f(a, b, c)`. Arguments are positional or named (`crop(img, x=0, ...)`);
+  no positional argument may follow a named one.
+- Values: integers (`-5`), `"strings"`, `#rgb[a]` / `#rrggbb[aa]` colours, images, masks,
+  palettes, checks. In strings `\"` and `\` are escapes; any other `\` is kept, so
+  `"C:\pages\p07.png"` works as written.
+- Mask algebra: `a & b` (both), `a + b` (either), `a - b` (difference), `~a` (invert).
+  Precedence, tightest first: `~`, `&`, `+ -`, `|`. So `lines(p) & bbox(...) | grow(1)` grows
+  the intersection. An operator right after a pipe stage is an error; use parentheses.
 - Comments: `#` followed by a space (or `#`, or end of line) runs to the end of the line.
-- Ops: `load(path)`, `crop(img, x, y, w, h)`, `save(img, path)`.
+- Variables cannot use an op's name.
+
+| Ops | |
+|---|---|
+| Files | `load(path)`, `save(img, path)` |
+| Images | `crop(img, x, y, w, h)`, `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels) |
+| Selectors | `color(img, color, tol=0)` (per-channel RGBA tolerance, inclusive), `alpha(img, min=1, max=255)`, `flood(img, x, y, tol=0, conn=4)`, `lines(img, dark=96, soft=160)` (pixels at most `dark` in lightness over white, plus their anti-aliased edge up to `soft`), `bbox(x, y, w, h)`, `all([img])` |
+| Masks | `grow(mask, n=1)`, `shrink(mask, n=1)` (square neighbourhood; the image border never erodes), `components(mask, min=1, [max], conn=8)` (keeps parts by pixel count), `name(mask, "name")` |
+| Values | `palette(color, ...)` (up to 256 colours) |
+| Checks | `check(img, checks..., [base])` with `unchanged_outside(mask)`, `palette_in(mask, palette, tol=0)`, `size_eq(w, h)`, `no_new_colors()`, `changed_max(n)` |
+
+`[x]` marks an optional argument. `bbox()` and `all()` have no size of their own: they take
+the size of the image or mask they meet (`m & bbox(...)`, `recolor(img, bbox(...), ...)`), and
+`~` inverts them; to combine two of them, give one a size first: `bbox(...) & all(img)`.
+`grow`, `shrink` and `components` need a sized mask. A check compares the
+image with the **head of its pipe** (in `page | recolor(...) | check(...)`, the baseline is
+`page`), or with `base=` when given. A comparing check whose baseline is the image itself is
+an error, not a silent pass. `palette_in` and `no_new_colors` look at the colour of visible
+pixels (alpha > 0); `unchanged_outside` and `changed_max` compare all four channels.
+`name()` keeps a mask for later evals in the same session (the MCP server, M2); a failed eval
+keeps nothing.
 
 ## Safety
 
@@ -76,9 +119,9 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
   directories for symlinks at the same moment.
 - **Decompression bombs and runaway scripts.** Image size is checked from the header before
   any pixel buffer is allocated. Defaults: 256 MiB per file, 100 megapixels and 32768 px per
-  side per image, 2 GiB of images per eval, 256 KiB per script, 10,000 op calls, nesting depth
-  256. PNG text and ICC chunks are skipped unread.
-- **Transactions.** Files are written only after every statement succeeded: first all as temp
+  side per image, 2 GiB of images, masks and scratch space per eval, 256 KiB per script,
+  10,000 op calls and operators, nesting depth 256. PNG text and ICC chunks are skipped unread.
+- **Transactions.** Files are written only after every statement and check succeeded: first all as temp
   files, then renamed into place. Conflicting saves (same file twice, a file another save needs
   as a directory) fail at `save()`, before anything is written.
 - **`#![forbid(unsafe_code)]`** in every Pigment crate.
@@ -109,7 +152,7 @@ cargo build --release   # one binary: target/release/pigment
 cargo test --workspace  # PIGMENT_BLESS=1 regenerates fixtures and golden files
 ```
 
-Release binary after M0 (CI, x86_64): 523 KB on Windows, 645 KB on Linux.
+Release binary after M1 (x86_64, local build): 694 KB on Windows.
 
 ## Credits
 

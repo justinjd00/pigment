@@ -24,9 +24,9 @@ pub enum Tok {
 impl Tok {
     pub fn describe(&self) -> String {
         match self {
-            Tok::Ident(s) => format!("name '{s}'"),
+            Tok::Ident(s) => format!("name '{}'", crate::clip(s, 40)),
             Tok::Int(n) => format!("number {n}"),
-            Tok::Str(s) => format!("string \"{s}\""),
+            Tok::Str(s) => format!("string \"{}\"", crate::clip(s, 40)),
             Tok::Color(_) => "colour".into(),
             Tok::LParen => "'('".into(),
             Tok::RParen => "')'".into(),
@@ -79,7 +79,8 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                         Error::script(
                             span,
                             format!(
-                                "bad colour '#{lit}'. use #rgb #rgba #rrggbb or #rrggbbaa; comments start with '# '"
+                                "bad colour '#{}'. use #rgb #rgba #rrggbb or #rrggbbaa; comments start with '# '",
+                                crate::clip(&lit, 12)
                             ),
                         )
                     })?;

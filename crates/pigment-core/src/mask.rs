@@ -145,7 +145,8 @@ impl Mask {
         let (w, h) = (self.width, self.height);
         let mut seen = vec![false; self.bits.len()];
         let mut out = Mask::new(w, h);
-        let (mut stack, mut part) = (Vec::new(), Vec::new());
+        // Each holds every pixel at most once; sized up front so they never reallocate.
+        let (mut stack, mut part) = (Vec::with_capacity(self.bits.len()), Vec::with_capacity(self.bits.len()));
         for start in 0..self.bits.len() {
             if !self.bits[start] || seen[start] {
                 continue;

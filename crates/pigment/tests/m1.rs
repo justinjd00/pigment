@@ -173,7 +173,7 @@ fn m1_language_errors_teach_the_fix() {
         ),
         (
             "x = m & bbox(90, 90, 10, 10)",
-            "error l3 c9: bbox 90,90,10,10 is outside the 96x96 image (valid: x+w<=96, y+h<=96, w,h>=1)",
+            "error l3 c7: '&': bbox 90,90,10,10 is outside the 96x96 image (valid: x+w<=96, y+h<=96, w,h>=1)",
         ),
         (
             "x = m & color(load(\"flats.png\"), #000000)",

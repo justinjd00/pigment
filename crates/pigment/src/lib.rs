@@ -136,3 +136,9 @@ pub fn script_too_long(limits: &Limits) -> Error {
         format!("script is more than {} bytes (limit max_script_bytes)", limits.max_script_bytes),
     )
 }
+
+/// `s` cut to at most `max` characters, with "..." when cut, so no single token can blow up
+/// a report or error message.
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 3).collect::<String>() + "..." }
+}
