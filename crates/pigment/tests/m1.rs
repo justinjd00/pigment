@@ -265,6 +265,23 @@ fn m1_fuzz_10k_scripts_no_panic() {
     let r = root("fuzz");
     let sb = Sandbox::new(&[&r]).unwrap();
     let lim = Limits { max_ops: 200, ..Limits::default() };
+    // The kernels at their extremes first: each run ends in a result or an error, never a panic.
+    for s in [
+        "page = load(\"lines.png\")
+page | resize(1, 32768)",
+        "page = load(\"lines.png\")
+page | resize(32768, 1)",
+        "page = load(\"lines.png\")
+page | resize(w=9223372036854775807)",
+        "page = load(\"lines.png\")
+page | crop(0, 0, 1, 1) | resize(h=32768)",
+        "page = load(\"lines.png\")
+page | crop(0, 0, 1, 1) | resize(32768, 32768)",
+    ] {
+        if let Err(e) = eval(s, &sb, &lim) {
+            assert!(!e.msg.is_empty(), "empty error for {s:?}");
+        }
+    }
     let mut rng = Rng::new(0xf022);
     let mut session = Session::default();
     let (mut ok, mut failed) = (0, 0);
@@ -334,10 +351,11 @@ const OPS: &[&str] = &[
     "size_eq",
     "no_new_colors",
     "changed_max",
+    "resize",
     "fooo",
 ];
 const PARAMS: &[&str] =
-    &["tol", "conn", "dark", "soft", "min", "max", "n", "to", "base", "mask", "x", "path", "quality"];
+    &["tol", "conn", "dark", "soft", "min", "max", "n", "to", "base", "mask", "x", "path", "quality", "w", "h"];
 
 fn pick<'a>(rng: &mut Rng, xs: &[&'a str]) -> &'a str {
     xs[rng.below(xs.len() as u32) as usize]

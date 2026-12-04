@@ -2,7 +2,7 @@
 
 use crate::eval::{Args, Ctx, ImageV, MaskV, Pending, Shape, Slot, Value, is_op, mask_bytes};
 use crate::{Error, ErrorKind};
-use pigment_core::{Image, Mask, Rect, check, edit, select};
+use pigment_core::{Image, Mask, Rect, check, edit, kernel, select};
 use pigment_io::normalize_path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -78,6 +78,7 @@ pub(crate) const OPS: &[Op] = &[
     Op { name: "palette_in", params: &[p("mask", Req), p("palette", Req), p("tol", Int(0))], run: op_palette_in },
     Op { name: "palette_map", params: &[p("img", Req), p("palette", Req), p("mask", Opt)], run: op_palette_map },
     Op { name: "recolor", params: &[p("img", Req), p("mask", Req), p("to", Req)], run: op_recolor },
+    Op { name: "resize", params: &[p("img", Req), p("w", Opt), p("h", Opt)], run: op_resize },
     Op { name: "save", params: &[p("img", Req), p("path", Req), p("quality", Opt)], run: op_save },
     Op { name: "shrink", params: &[p("mask", Req), p("n", Int(1))], run: op_shrink },
     Op { name: "size_eq", params: &[p("w", Req), p("h", Req)], run: op_size_eq },
@@ -299,6 +300,48 @@ fn op_crop(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     }
     let out = img.v.crop(r).map_err(|e| Error::script(a.span, e))?;
     ctx.lines.push(format!("l{} crop {}x{} -> {r}", a.line(), img.v.width(), img.v.height()));
+    Ok(Value::Image(ctx.hold_image(out)))
+}
+
+/// `max(1, round(other * given / along))`, half up, without overflow.
+fn keep_aspect(other: u32, given: u64, along: u32) -> u64 {
+    let v = (2 * u128::from(other) * u128::from(given) + u128::from(along)) / (2 * u128::from(along));
+    u64::try_from(v).unwrap_or(u64::MAX).max(1)
+}
+
+fn op_resize(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let img = a.image(0, "img")?;
+    let max = i64::from(ctx.limits.max_side);
+    let side = |i: usize, name: &str| match a.slots[i] {
+        Some(_) => a.int_in(i, name, 1, max).map(|n| Some(n as u64)),
+        None => Ok(None),
+    };
+    let (sw, sh) = (img.v.width(), img.v.height());
+    let (dw, dh) = match (side(1, "w")?, side(2, "h")?) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, keep_aspect(sh, w, sw)),
+        (None, Some(h)) => (keep_aspect(sw, h, sh), h),
+        (None, None) => {
+            return Err(Error::script(
+                a.span,
+                "resize: give w or h (or both); a missing side keeps the aspect ratio".into(),
+            ));
+        }
+    };
+    let too_big = |e: String| Error::script(a.span, format!("resize: result {e}"));
+    let (Ok(dw), Ok(dh)) = (u32::try_from(dw), u32::try_from(dh)) else {
+        return Err(too_big(format!("image is {dw}x{dh}; max side is {max} (limit max_side)")));
+    };
+    ctx.limits.check_dims(dw, dh).map_err(too_big)?;
+    let line = format!("l{} resize {sw}x{sh} -> {dw}x{dh}", a.line());
+    if (dw, dh) == (sw, sh) {
+        ctx.lines.push(format!("{line} (same size, unchanged)"));
+        return Ok(Value::Image(img));
+    }
+    let work = kernel::resize_work(sw, sh, dw, dh);
+    a.reserve(ctx, work.bytes())?;
+    let out = kernel::resize(&img.v, dw, dh, ctx.limits.max_threads, &work);
+    ctx.lines.push(line);
     Ok(Value::Image(ctx.hold_image(out)))
 }
 

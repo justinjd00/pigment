@@ -1,0 +1,13 @@
+ok
+ l1 load lines.png 96x96
+ l2 load rgba.png 64x48
+ l3 resize 96x96 -> 37x41
+ l4 resize 96x96 -> 211x150
+ l5 resize 64x48 -> 37x41
+ l6 resize 64x48 -> 211x150
+ l7 resize 96x96 -> 48x48
+ l8 resize 64x48 -> 128x96
+ wrote lines_37x41.png 37x41
+ wrote lines_211x150.png 211x150
+ wrote rgba_37x41.png 37x41
+ wrote rgba_211x150.png 211x150

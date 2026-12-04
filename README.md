@@ -91,7 +91,7 @@ the same row bands whatever the thread count, so files and reports are byte-iden
 | Ops | |
 |---|---|
 | Files | `load(path)` (PNG, JPEG, WebP), `save(img, path, [quality])` (format from the extension: `.png`, `.jpg`/`.jpeg`, `.webp`) |
-| Images | `crop(img, x, y, w, h)`, `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels) |
+| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels) |
 | Selectors | `color(img, color, tol=0)` (per-channel RGBA tolerance, inclusive), `alpha(img, min=1, max=255)`, `flood(img, x, y, tol=0, conn=4)`, `lines(img, dark=96, soft=160)` (pixels at most `dark` in lightness over white, plus their anti-aliased edge up to `soft`), `bbox(x, y, w, h)`, `all([img])` |
 | Masks | `grow(mask, n=1)`, `shrink(mask, n=1)` (square neighbourhood; the image border never erodes), `components(mask, min=1, [max], conn=8)` (keeps parts by pixel count), `name(mask, "name")` |
 | Values | `palette(color, ...)` (up to 256 colours) |
