@@ -2,18 +2,21 @@
 //!
 //! ```text
 //! page = load("page.png")
-//! page | crop(10, 10, 64, 64) | save("out/face.png")
+//! face = lines(page) & bbox(28, 30, 40, 40) | name("face")
+//! page | recolor(face, to=#7a3b2e) | check(unchanged_outside(face)) | save("out/p.png")
 //! ```
 //!
 //! [`eval`] runs a script as one transaction: files are written only after every
-//! statement succeeded, and the result is a short text report.
+//! statement and check succeeded, and the result is a short text report. A [`Session`]
+//! keeps named masks between evals.
 #![forbid(unsafe_code)]
 
 mod eval;
 mod lex;
+mod ops;
 mod parse;
 
-pub use eval::{Report, eval};
+pub use eval::{Report, Session, eval};
 pub use pigment_core::{Image, Limits};
 pub use pigment_io::Sandbox;
 
@@ -31,6 +34,8 @@ pub enum ErrorKind {
     Script,
     /// File access, sandbox, limits or codec failure. Exit code 1.
     Io,
+    /// A `check(...)` found a broken contract. Exit code 3.
+    Check,
 }
 
 /// A failed eval. Display gives the agent-facing text.
@@ -61,6 +66,7 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self.kind {
             ErrorKind::Script | ErrorKind::Io => 1,
+            ErrorKind::Check => 3,
         }
     }
 

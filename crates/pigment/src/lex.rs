@@ -13,6 +13,10 @@ pub enum Tok {
     Comma,
     Eq,
     Pipe,
+    Amp,
+    Plus,
+    Minus,
+    Tilde,
     Newline,
     Eof,
 }
@@ -29,6 +33,10 @@ impl Tok {
             Tok::Comma => "','".into(),
             Tok::Eq => "'='".into(),
             Tok::Pipe => "'|'".into(),
+            Tok::Amp => "'&'".into(),
+            Tok::Plus => "'+'".into(),
+            Tok::Minus => "'-'".into(),
+            Tok::Tilde => "'~'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of script".into(),
         }
@@ -79,13 +87,17 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                     i = j;
                 }
             }
-            '(' | ')' | ',' | '=' | '|' => {
+            '(' | ')' | ',' | '=' | '|' | '&' | '+' | '-' | '~' => {
                 out.push((
                     match c {
                         '(' => Tok::LParen,
                         ')' => Tok::RParen,
                         ',' => Tok::Comma,
                         '=' => Tok::Eq,
+                        '&' => Tok::Amp,
+                        '+' => Tok::Plus,
+                        '-' => Tok::Minus,
+                        '~' => Tok::Tilde,
                         _ => Tok::Pipe,
                     },
                     span,
@@ -123,7 +135,8 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 i += 1;
                 out.push((Tok::Str(s), span));
             }
-            '-' | '0'..='9' => {
+            // A leading '-' is its own token; the parser makes `-` + number a negative number.
+            '0'..='9' => {
                 let mut j = i + 1;
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     j += 1;

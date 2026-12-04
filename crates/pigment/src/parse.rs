@@ -1,7 +1,27 @@
-//! Parser: tokens to statements. `a | f(b)` is sugar for `f(a, b)`.
+//! Parser: tokens to statements.
+//!
+//! Precedence, loosest first: `|` pipe stages, `+` `-` (union, difference), `&`
+//! (intersection), `~` (invert) and `-` before a number. `a | f(b)` calls `f(a, b)`.
 
 use crate::lex::Tok;
 use crate::{Error, Span};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    And,
+    Or,
+    Minus,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::And => "&",
+            BinOp::Or => "+",
+            BinOp::Minus => "-",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -9,16 +29,83 @@ pub enum Expr {
     Str(String, Span),
     Color([u8; 4], Span),
     Var(String, Span),
-    Call { name: String, span: Span, args: Vec<Arg> },
+    Call(Call),
+    /// `head | stage | stage`: each stage gets the previous value as its first argument.
+    Pipe {
+        head: Box<Expr>,
+        stages: Vec<Call>,
+    },
+    /// `span` is the operator's position.
+    Bin {
+        op: BinOp,
+        span: Span,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Not {
+        span: Span,
+        inner: Box<Expr>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub name: String,
+    pub span: Span,
+    pub args: Vec<Arg>,
 }
 
 impl Expr {
+    /// Where the expression starts.
     pub fn span(&self) -> Span {
         match self {
-            Expr::Int(_, s) | Expr::Str(_, s) | Expr::Color(_, s) | Expr::Var(_, s) => *s,
-            Expr::Call { span, .. } => *span,
+            Expr::Int(_, s) | Expr::Str(_, s) | Expr::Color(_, s) | Expr::Var(_, s) | Expr::Not { span: s, .. } => *s,
+            Expr::Call(c) => c.span,
+            Expr::Pipe { head, .. } => head.span(),
+            Expr::Bin { lhs, .. } => lhs.span(),
         }
     }
+
+    /// Short source-like text for reports, e.g. `bbox(0, 4, 2, 2)` or `face`.
+    pub fn label(&self) -> String {
+        let s = match self {
+            Expr::Int(n, _) => n.to_string(),
+            Expr::Str(s, _) => format!("{s:?}"),
+            Expr::Color(c, _) => color_text(*c),
+            Expr::Var(n, _) => n.clone(),
+            Expr::Call(c) => c.label(),
+            Expr::Pipe { head, stages } => {
+                let mut s = head.label();
+                for st in stages {
+                    s += &format!(" | {}", st.label());
+                }
+                s
+            }
+            Expr::Bin { op, lhs, rhs, .. } => format!("{} {} {}", lhs.label(), op.symbol(), rhs.label()),
+            Expr::Not { inner, .. } => format!("~{}", inner.label()),
+        };
+        if s.chars().count() > 48 { s.chars().take(45).collect::<String>() + "..." } else { s }
+    }
+}
+
+impl Call {
+    pub fn label(&self) -> String {
+        let args: Vec<String> = self
+            .args
+            .iter()
+            .map(|a| match &a.name {
+                Some((n, _)) => format!("{n}={}", a.value.label()),
+                None => a.value.label(),
+            })
+            .collect();
+        format!("{}({})", self.name, args.join(", "))
+    }
+}
+
+/// `#rrggbb`, or `#rrggbbaa` when not opaque.
+pub fn color_text(c: [u8; 4]) -> String {
+    let rgb = pigment_core::hex([c[0], c[1], c[2]]);
+    if c[3] == 255 { rgb } else { format!("{rgb}{:02x}", c[3]) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,8 +120,8 @@ pub enum Stmt {
     Expr(Expr),
 }
 
-/// Parses a token stream. `max_depth` caps nesting (parentheses, calls and pipe stages)
-/// so evaluation cannot overflow the stack.
+/// Parses a token stream. `max_depth` caps nesting (parentheses, calls, pipe stages and
+/// operators) so evaluation cannot overflow the stack.
 pub fn parse(toks: &[(Tok, Span)], max_depth: usize) -> Result<Vec<Stmt>, Error> {
     let mut p = Parser { toks, pos: 0, depth: 0, max_depth };
     let mut out = Vec::new();
@@ -114,7 +201,8 @@ impl Parser<'_> {
         Ok(Stmt::Expr(self.pipe()?))
     }
 
-    /// `primary ('|' call)*`; a line that starts with `|` continues the previous pipe.
+    /// `alg ('|' call)*`; a line that starts with `|` continues the previous pipe.
+    /// Nesting depth is restored afterwards: it counts per expression.
     fn pipe(&mut self) -> Result<Expr, Error> {
         let start_depth = self.depth;
         let r = self.pipe_stages();
@@ -122,25 +210,22 @@ impl Parser<'_> {
         r
     }
 
-    /// Each stage nests the expression one level deeper, so it counts toward `max_depth`.
     fn pipe_stages(&mut self) -> Result<Expr, Error> {
-        let mut lhs = self.primary()?;
+        let head = self.alg()?;
+        let mut stages = Vec::new();
         loop {
             let mut n = 0;
             while self.peek_at(n) == &Tok::Newline {
                 n += 1;
             }
             if self.peek_at(n) != &Tok::Pipe {
-                return Ok(lhs);
+                break;
             }
             self.pos += n + 1;
             self.skip_newlines();
             self.enter(self.span())?;
             match self.primary()? {
-                Expr::Call { name, span, mut args } => {
-                    args.insert(0, Arg { name: None, value: lhs });
-                    lhs = Expr::Call { name, span, args };
-                }
+                Expr::Call(c) => stages.push(c),
                 other => {
                     return Err(Error::script(
                         other.span(),
@@ -148,6 +233,71 @@ impl Parser<'_> {
                     ));
                 }
             }
+            if matches!(self.peek(), Tok::Amp | Tok::Plus | Tok::Minus) {
+                return Err(Error::script(
+                    self.span(),
+                    "an operator after a pipe stage is ambiguous; use parentheses: (a | f()) & b".into(),
+                ));
+            }
+        }
+        Ok(if stages.is_empty() { head } else { Expr::Pipe { head: Box::new(head), stages } })
+    }
+
+    /// `term (('+' | '-') term)*`
+    fn alg(&mut self) -> Result<Expr, Error> {
+        let mut lhs = self.term()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => BinOp::Or,
+                Tok::Minus => BinOp::Minus,
+                _ => return Ok(lhs),
+            };
+            let span = self.span();
+            self.pos += 1;
+            self.enter(span)?;
+            let rhs = self.term()?;
+            lhs = Expr::Bin { op, span, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+    }
+
+    /// `unary ('&' unary)*`
+    fn term(&mut self) -> Result<Expr, Error> {
+        let mut lhs = self.unary()?;
+        while self.peek() == &Tok::Amp {
+            let span = self.span();
+            self.pos += 1;
+            self.enter(span)?;
+            let rhs = self.unary()?;
+            lhs = Expr::Bin { op: BinOp::And, span, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        }
+        Ok(lhs)
+    }
+
+    /// `'~' unary | '-' number | primary`
+    fn unary(&mut self) -> Result<Expr, Error> {
+        let span = self.span();
+        match self.peek() {
+            Tok::Tilde => {
+                self.pos += 1;
+                self.enter(span)?;
+                let inner = self.unary()?;
+                Ok(Expr::Not { span, inner: Box::new(inner) })
+            }
+            Tok::Minus => {
+                self.pos += 1;
+                match self.next() {
+                    (Tok::Int(n), _) => Ok(Expr::Int(-n, span)),
+                    (Tok::Ident(_), _) => Err(Error::script(
+                        span,
+                        "'-' before a name: use ~ to invert a mask, or a - b for a difference".into(),
+                    )),
+                    (t, _) => Err(Error::script(
+                        span,
+                        format!("'-' must come before a number or between two masks, found {}", t.describe()),
+                    )),
+                }
+            }
+            _ => self.primary(),
         }
     }
 
@@ -162,7 +312,7 @@ impl Parser<'_> {
                 self.enter(span)?;
                 let args = self.args();
                 self.depth -= 1;
-                Expr::Call { name, span, args: args? }
+                Expr::Call(Call { name, span, args: args? })
             }
             Tok::Ident(name) => Expr::Var(name, span),
             Tok::LParen => {
@@ -182,9 +332,7 @@ impl Parser<'_> {
     fn args(&mut self) -> Result<Vec<Arg>, Error> {
         let mut args = Vec::new();
         loop {
-            while self.peek() == &Tok::Newline {
-                self.pos += 1;
-            }
+            self.skip_newlines();
             if self.peek() == &Tok::RParen {
                 self.pos += 1;
                 return Ok(args);
@@ -202,9 +350,7 @@ impl Parser<'_> {
                 return Err(Error::script(value.span(), "positional argument after a named one".into()));
             }
             args.push(Arg { name, value });
-            while self.peek() == &Tok::Newline {
-                self.pos += 1;
-            }
+            self.skip_newlines();
             match self.peek() {
                 Tok::Comma => self.pos += 1,
                 Tok::RParen => {}
@@ -237,9 +383,17 @@ mod tests {
     }
 
     #[test]
-    fn pipe_desugars_to_first_argument() {
-        assert_eq!(p("a | f(1)"), p("f(a, 1)"));
-        assert_eq!(p("a\n  | f(1)\n  | g(x=2)"), p("g(f(a, 1), x=2)"));
+    fn pipe_stages_continue_across_lines() {
+        assert_eq!(p("a\n  | f(1)\n  | g(x=2)"), p("a | f(1) | g(x=2)"));
+    }
+
+    #[test]
+    fn precedence_and_negative_numbers() {
+        assert_eq!(p("a + b & ~c - d"), p("(a + (b & (~c))) - d"));
+        assert_eq!(p("a & b | f()"), p("(a & b) | f()"));
+        assert_eq!(p("f(-5, a -b)"), p("f(-5, a - b)"));
+        let e = |s: &str| parse(&lex(s).unwrap(), 64).unwrap_err().to_string();
+        assert_eq!(e("x = - (a)"), "error l1 c5: '-' must come before a number or between two masks, found '('");
     }
 
     #[test]
@@ -261,6 +415,10 @@ mod tests {
         assert!(!ok("a | f() | f() | f() | f()"));
         assert!(ok("f(f(f(f(1))))"));
         assert!(!ok("f(f(f(f(f(1)))))"));
+        assert!(ok("a + a + a + a + a"));
+        assert!(!ok("a + a + a + a + a + a"));
+        assert!(ok("~~~~a"));
+        assert!(!ok("~~~~~a"));
         // Depth is per expression, not per script.
         assert!(ok("((((1))))
 ((((1))))"));

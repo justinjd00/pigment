@@ -12,7 +12,8 @@ const USAGE: &str = "usage: pigment eval (<script.pig> | -e <script> | -) [--roo
                 Relative paths in the script resolve against the first root.
 
 exit codes: 0 ok, 1 script or I/O error (the last line says what was written:
-            \"(nothing written)\" or \"(partial write: ...)\"), 2 usage error";
+            \"(nothing written)\" or \"(partial write: ...)\"), 2 usage error,
+            3 a check failed (nothing written)";
 
 fn usage_error(msg: &str) -> ExitCode {
     eprintln!("pigment: {msg}\n\n{USAGE}");

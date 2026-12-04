@@ -1,0 +1,7 @@
+ok
+ l2 load lines.png 96x96
+ l3 lines -> 912 px in 10,10,76,76
+ l3 name features 164 px in 32,36,32,28
+ l5 recolor features: 164 px changed in 32,36,32,28
+ l6 check ok: unchanged_outside palette_in
+ wrote out/face_recolored.png 96x96

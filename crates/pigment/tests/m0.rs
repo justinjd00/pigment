@@ -79,7 +79,7 @@ fn m0_feedback_golden() {
 fn m0_parse_error_line_col_didyoumean() {
     let r = root("didyoumean");
     let e = run(&r, "page = load(\"lines.png\")\npage | crp(0, 0, 4, 4)").unwrap_err();
-    assert_eq!(e.to_string(), "error l2 c8: unknown op 'crp'. did you mean crop? valid: crop load save");
+    assert_eq!(e.to_string(), "error l2 c8: unknown op 'crp'. did you mean crop?");
     let e = run(&r, "page = load(\"lines.png\")\npage | crop(0, 0, 4, 4, hieght=2)").unwrap_err();
     assert_eq!(e.to_string(), "error l2 c25: crop: unknown argument 'hieght'. usage: crop(img, x, y, w, h)");
     let e = run(&r, "page = load(pth=\"lines.png\")").unwrap_err();

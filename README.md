@@ -32,7 +32,7 @@ ok
 Errors point at the line and column and suggest a fix:
 
 ```text
-error l2 c8: unknown op 'crp'. did you mean crop? valid: crop load save
+error l2 c8: unknown op 'crp'. did you mean crop?
 (nothing written)
 ```
 
