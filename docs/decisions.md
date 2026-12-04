@@ -94,3 +94,7 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
 - **Lexer:** `#` starts a comment only before a space, tab, `#` or end of line (as documented);
   invisible characters are shown escaped with their code point; escape errors point at the
   backslash. Grouping parentheses may span lines.
+- **Strings keep unknown backslashes.** `\"` and `\\` are escapes; any other `\` stays in
+  the string, so Windows paths work without doubling. A string ending in `\` needs `\\` or `/`.
+- **Known limit:** if staging fails partway (disk full, permissions), directories created for
+  earlier outputs may remain, empty. No file is left behind.

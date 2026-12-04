@@ -48,7 +48,7 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
 | Exit code | Meaning |
 |---|---|
 | 0 | ok, files written |
-| 1 | script or I/O error, nothing written |
+| 1 | script or I/O error; the last line says `(nothing written)`, or `(partial write: …)` if renaming finished files into place failed partway |
 | 2 | usage error |
 
 ## Language (M0 subset)
@@ -56,8 +56,9 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
 - Statements: `name = expr` or `expr`, one per line. A line starting with `|` continues the
   previous pipe; newlines inside `( )` are ignored.
 - `a | f(b, c)` is `f(a, b, c)`. Arguments are positional or named (`crop(img, x=0, ...)`).
-- Values: integers, `"strings"`, `#rrggbb[aa]` colours, images.
-- Comments: `# ` to end of line.
+- Values: integers, `"strings"`, `#rrggbb[aa]` colours, images. In strings `\"` and `\\` are
+  escapes; any other `\` is kept, so `"C:\pages\p07.png"` works as written.
+- Comments: `#` followed by a space (or `#`, or end of line) runs to the end of the line.
 - Ops: `load(path)`, `crop(img, x, y, w, h)`, `save(img, path)`.
 
 ## Safety

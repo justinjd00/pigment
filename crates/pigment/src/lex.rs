@@ -97,19 +97,23 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 i += 1;
                 loop {
                     match chars.get(i) {
-                        None | Some('\n') => return Err(Error::script(span, "unterminated string".into())),
-                        Some('"') => break,
-                        Some('\\') => {
-                            match chars.get(i + 1) {
-                                Some('"') => s.push('"'),
-                                Some('\\') => s.push('\\'),
-                                _ => {
-                                    let at = Span { line, col: col + (i - start) as u32 };
-                                    return Err(Error::script(at, "bad escape; only \\\" and \\\\".into()));
-                                }
-                            }
-                            i += 2;
+                        None | Some('\n') => {
+                            let hint = if s.contains('"') { " (a string ending in \\ needs \\\\ or /)" } else { "" };
+                            return Err(Error::script(span, format!("unterminated string{hint}")));
                         }
+                        Some('"') => break,
+                        // `\"` and `\\` are escapes; any other backslash is kept as is, so
+                        // Windows paths like "C:\pages\p07.png" work without doubling.
+                        Some('\\') => match chars.get(i + 1) {
+                            Some(&e @ ('"' | '\\')) => {
+                                s.push(e);
+                                i += 2;
+                            }
+                            _ => {
+                                s.push('\\');
+                                i += 1;
+                            }
+                        },
                         Some(&ch) => {
                             s.push(ch);
                             i += 1;
@@ -188,10 +192,18 @@ mod tests {
 
     #[test]
     fn error_positions_and_invisible_characters() {
-        let e = lex(r#"x = load("abc\q.png")"#).unwrap_err().to_string();
-        assert_eq!(e, r#"error l1 c14: bad escape; only \" and \\"#);
+        let e = lex(r#"x = load("C:\dir\")"#).unwrap_err().to_string();
+        assert_eq!(e, r#"error l1 c10: unterminated string (a string ending in \ needs \\ or /)"#);
         let e = lex("x = \u{200b}1").unwrap_err().to_string();
         assert_eq!(e, r"error l1 c5: unexpected character '\u{200b}' (U+200B)");
+    }
+
+    #[test]
+    fn single_backslashes_stay_in_strings() {
+        let t = lex(r#""C:\pages\p07.png" "a\"b" "c\\d""#).unwrap();
+        assert_eq!(t[0].0, Tok::Str(r"C:\pages\p07.png".into()));
+        assert_eq!(t[1].0, Tok::Str(r#"a"b"#.into()));
+        assert_eq!(t[2].0, Tok::Str(r"c\d".into()));
     }
 
     #[test]

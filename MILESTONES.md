@@ -32,5 +32,5 @@ An adversarial review after the first commit confirmed 14 defects (stack overflo
 nesting, non-transactional commit, UNC paths reaching the network, OS-dependent path handling
 and error text, missing memory budget, and smaller CLI/lexer issues). All are fixed with
 regression tests in `crates/pigment/tests/m0_hardening.rs` and `crates/pigment-io/tests/sandbox.rs`;
-see `docs/decisions.md`. Totals: 51 tests, 0 failures on Windows; CI runs the same suite on
+see `docs/decisions.md`. Totals: 52 tests, 0 failures on Windows; CI runs the same suite on
 Windows and Linux.
