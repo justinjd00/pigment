@@ -153,10 +153,7 @@ impl Sandbox {
     /// Reads a file of at most `max_bytes` bytes; `limit` names that limit in the error.
     pub fn read_file(&self, path: &str, max_bytes: u64, limit: &str) -> Result<Vec<u8>, String> {
         let p = self.resolve_read(path)?;
-        let len = fs::metadata(&p).map_err(|e| format!("{path}: {}", io_msg(&e)))?.len();
-        if len > max_bytes {
-            return Err(format!("{path}: file is {len} bytes; max is {max_bytes} (limit {limit})"));
-        }
+        let len = len_within(&p, path, max_bytes, limit)?;
         let mut buf = Vec::with_capacity(len as usize);
         File::open(&p)
             .and_then(|f| f.take(max_bytes + 1).read_to_end(&mut buf))
@@ -165,6 +162,12 @@ impl Sandbox {
             return Err(format!("{path}: file grew past {max_bytes} bytes while reading (limit {limit})"));
         }
         Ok(buf)
+    }
+
+    /// The length of the file at `path` (sandboxed), refused above `max_bytes`; nothing is
+    /// read, so a caller can reserve memory for the file first.
+    pub fn file_len(&self, path: &str, max_bytes: u64, limit: &str) -> Result<u64, String> {
+        len_within(&self.resolve_read(path)?, path, max_bytes, limit)
     }
 
     /// Writes `bytes` to a temp file next to `path` (creating parent directories inside the
@@ -344,6 +347,15 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse_point(_meta: &fs::Metadata) -> bool {
     false
+}
+
+/// The length of the resolved file `p` (named `path` in errors), refused above `max_bytes`.
+fn len_within(p: &Path, path: &str, max_bytes: u64, limit: &str) -> Result<u64, String> {
+    let len = fs::metadata(p).map_err(|e| format!("{path}: {}", io_msg(&e)))?.len();
+    if len > max_bytes {
+        return Err(format!("{path}: file is {len} bytes; max is {max_bytes} (limit {limit})"));
+    }
+    Ok(len)
 }
 
 #[cfg(test)]

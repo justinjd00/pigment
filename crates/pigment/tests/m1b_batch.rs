@@ -725,8 +725,8 @@ fn m1b_batch_budget_per_file() {
     for n in ["a", "b", "c"] {
         put(&r, &format!("pages/{n}.png"), "lines");
     }
-    // One file holds its 96x96 image (36,864 B) plus the PNG encode scratch (16 B/px + 1 MiB):
-    // 1,232,896 B at the peak, about 62% of 2,000,000.
+    // One file holds its 96x96 image (36,864 B) plus the PNG encode scratch (17 B/px + 1 MiB):
+    // 1,242,112 B at the peak, about 62% of 2,000,000.
     let s = "img = load(input())\nimg | save(output())";
     let lim = Limits { max_eval_bytes: 2_000_000, ..Limits::default() };
     let (_, sum) = batch_with(&r, s, "pages/*.png", Some("out/{stem}.png"), &lim, |_| {});

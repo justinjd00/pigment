@@ -308,8 +308,11 @@ fn op_load(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
             ),
         ));
     }
-    let bytes =
-        ctx.sandbox.read_file(&path, ctx.limits.max_file_bytes, "max_file_bytes").map_err(|e| Error::io(at, e))?;
+    let max = ctx.limits.max_file_bytes;
+    let len = ctx.sandbox.file_len(&path, max, "max_file_bytes").map_err(|e| Error::io(at, e))?;
+    // The file is read before its header says what else to reserve.
+    a.reserve(ctx, len)?;
+    let bytes = ctx.sandbox.read_file(&path, max, "max_file_bytes").map_err(|e| Error::io(at, e))?;
     let io = |e: String| Error::io(at, format!("{path}: {e}"));
     let h = pigment_io::peek_header(&bytes).map_err(io)?;
     ctx.limits.check_dims(h.width, h.height).map_err(io)?;
@@ -441,7 +444,7 @@ fn op_save(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     // Encoders allocate as they go: check their worst case before starting one.
     a.reserve(ctx, pigment_io::encode_scratch(f, w, h))?;
     let enc = pigment_io::encode_for_path(&path, &img.v, quality).map_err(|e| Error::io(at, e))?;
-    a.reserve(ctx, enc.bytes.len() as u64)?;
+    a.reserve(ctx, enc.bytes.capacity() as u64)?;
     let bytes = ctx.hold_bytes(enc.bytes);
     ctx.pending.push(Pending { path, key, span: at, bytes, w, h, note: enc.note });
     Ok(Value::Image(img))

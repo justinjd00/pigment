@@ -238,10 +238,11 @@ fn m1b_save_reserves_before_encode() {
         run_with(&r, &script, &Limits { max_eval_bytes: need, ..Limits::default() }).unwrap();
         assert!(r.join(out).exists());
     }
-    // The bounds themselves (decision 14, with the JPEG cap at 6 B/px + 64 KiB).
+    // The bounds themselves (decision 14, with the JPEG cap at 6 B/px + 64 KiB; M1b review:
+    // PNG 17 B/px, JPEG twice the cap for the shrink of the output buffer).
     let mib = 1 << 20;
-    assert_eq!(encode_scratch(Format::Png, 100, 10), 16 * 1000 + mib);
-    assert_eq!(encode_scratch(Format::Jpeg, 100, 10), 6 * 1000 + 64 * 1024 + mib);
+    assert_eq!(encode_scratch(Format::Png, 100, 10), 17 * 1000 + mib);
+    assert_eq!(encode_scratch(Format::Jpeg, 100, 10), 2 * (6 * 1000 + 64 * 1024) + mib);
     assert_eq!(encode_scratch(Format::Webp, 100, 10), 16 * 1000 + mib);
 }
 
@@ -352,4 +353,70 @@ fn m1b_save_lossy_note_report() {
     )
     .unwrap();
     assert_eq!(rep.lines[0], "l1 load out/a.jpg 96x96");
+}
+
+// M1b review, group 1 (codecs and memory limits).
+
+#[test]
+fn load_reserves_the_file_before_reading_it() {
+    // The file used to be read whole before the first budget check: a 3 MB file under a
+    // 1 MB budget was allocated, then refused. Now its length is reserved first, so a file
+    // that is not even an image gets the budget error, not the format error.
+    let r = root("load_file_first");
+    fs::write(r.join("big.bin"), vec![0x42; 3_000_000]).unwrap();
+    let lim = Limits { max_eval_bytes: 1_000_000, ..Limits::default() };
+    let e = run_with(&r, "load(\"big.bin\")", &lim).unwrap_err();
+    assert!(e.msg.starts_with("load: this eval would hold 3000000 bytes"), "{e}");
+    assert!(e.msg.contains(BUDGET), "{e}");
+    // max_file_bytes still comes first, and a small non-image still names its format.
+    let lim = Limits { max_eval_bytes: 1_000_000, max_file_bytes: 2_000_000, ..Limits::default() };
+    let e = run_with(&r, "load(\"big.bin\")", &lim).unwrap_err();
+    assert_eq!(e.msg, "big.bin: file is 3000000 bytes; max is 2000000 (limit max_file_bytes)");
+    fs::write(r.join("small.bin"), [0x42; 100]).unwrap();
+    let e = run(&r, "load(\"small.bin\")").unwrap_err();
+    assert_eq!(e.msg, "small.bin: unsupported format (supported: png, jpeg, webp)");
+}
+
+#[test]
+fn webp_lying_chunk_size_is_not_a_budget_error() {
+    // A 1 KB WebP whose chunk size field says 2 GiB used to reserve 3 GiB of tables and tell
+    // the agent to split its work. The size is clamped to the bytes present.
+    let r = root("webp_lying_size");
+    for name in ["ff_lossless_alpha.webp", "ff_lossy.webp"] {
+        let mut f = data(name);
+        f[16..20].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        fs::write(r.join("lie.webp"), &f).unwrap();
+        let rep = run(&r, "load(\"lie.webp\")").unwrap();
+        assert_eq!(rep.lines, ["l1 load lie.webp 61x37"], "{name}");
+    }
+}
+
+#[test]
+fn jpeg_cut_in_scan_then_eoi_loads_known_limit() {
+    // Known limit (README, decisions.md): a baseline JPEG cut inside its scan data and closed
+    // with EOI loads without error. zune decodes the missing MCUs from zero bits and writes
+    // every pixel opaque, so the opaque-pixel guard cannot see it, and zune exposes no signal.
+    // Detecting it would need a second entropy decoder. This pins today's pixels, so a change
+    // (a fix, or a zune upgrade) shows up here.
+    let r = root("jpeg_cut_eoi");
+    let base = data("s61_q90_444.jpg");
+    let mut i = 2;
+    while base[i + 1] != 0xda {
+        i += 2 + usize::from(u16::from_be_bytes([base[i + 2], base[i + 3]]));
+    }
+    let scan = i + 2 + usize::from(u16::from_be_bytes([base[i + 2], base[i + 3]]));
+    let mut cut = (scan + base.len()) / 2;
+    while base[cut - 1] == 0xff {
+        cut -= 1;
+    }
+    let mut f = base[..cut].to_vec();
+    f.extend_from_slice(&[0xff, 0xd9]);
+    fs::write(r.join("cut.jpg"), &f).unwrap();
+    let rep = run(&r, "load(\"cut.jpg\") | save(\"cut.png\")").unwrap();
+    assert_eq!(rep.lines, ["l1 load cut.jpg 61x37", "wrote cut.png 61x37"]);
+    golden("m1b_review_jpeg_cut_eoi.png", &fs::read(r.join("cut.png")).unwrap());
+    // Cut at the same place without EOI, the file fails.
+    fs::write(r.join("cut.jpg"), &base[..cut]).unwrap();
+    let e = run(&r, "load(\"cut.jpg\")").unwrap_err();
+    assert!(e.msg.starts_with("cut.jpg: bad jpeg: "), "{e}");
 }

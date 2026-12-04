@@ -375,8 +375,9 @@ impl Ctx<'_> {
         Rc::new(self.hold(m, bytes))
     }
 
+    /// Counts the allocation, not just the length (the encoders return exact-size buffers).
     pub(crate) fn hold_bytes(&self, b: Vec<u8>) -> Held<Vec<u8>> {
-        let n = b.len() as u64;
+        let n = b.capacity() as u64;
         self.hold(b, n)
     }
 

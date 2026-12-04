@@ -141,8 +141,8 @@ fn bomb_jpeg_sof_16384_pixels() {
 fn bomb_jpeg_ff00_differential() {
     // `FF 00` right after SOI: zune skips it as stuffing and goes on to the real 8000x8000
     // progressive frame; a naive marker walk reads it as a segment whose length (`FF E0`)
-    // jumps over that frame to a 1x1 SOF. The decoder is bounded by peek's 1x1 and must
-    // refuse the frame it actually finds.
+    // jumps over that frame to a 1x1 SOF. The header walk refuses `FF 00` (M1b review), and
+    // the decoder, bounded by a 1x1 header, must still refuse the frame it actually finds.
     let body = with_dims(input("s61_q90_prog.jpg"), 8000, 8000)[2..].to_vec();
     let mut bomb = vec![0xff, 0xd8, 0xff, 0x00];
     bomb.extend_from_slice(&body);
@@ -150,10 +150,10 @@ fn bomb_jpeg_ff00_differential() {
     assert!(bomb.len() <= target);
     bomb.resize(target, 0);
     bomb.extend_from_slice(&[0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
-    let h = peek_header(&bomb).unwrap();
-    assert_eq!((h.width, h.height), (1, 1));
+    assert_eq!(err(&bomb), "bad jpeg: expected a marker at byte 3");
+    let h = Header { format: Format::Jpeg, width: 1, height: 1, channels: 3, alpha: false, scratch_bytes: 0 };
     let start = std::time::Instant::now();
-    assert_eq!(err(&bomb), "bad jpeg: frame header differs from the first SOF");
+    assert_eq!(decode_with_header(&bomb, &h).unwrap_err(), "bad jpeg: frame header differs from the first SOF");
     assert!(start.elapsed().as_secs() < 2, "nothing may be decoded");
 }
 
@@ -334,8 +334,8 @@ fn m1b_webp_header_fields() {
     let ll_len = u64::from(u32::from_le_bytes(ll[16..20].try_into().unwrap()));
     let planes = 2 * 64 * 48 + 16 * mib;
     let cases = [
-        ("ff_lossy.webp", false, planes + 2 * lossy_len + mib),
-        ("ff_lossy_alpha.webp", true, planes + 2 * alpha_vp8_len + 5 * 61 * 37 + tables(alph_len) + mib),
+        ("ff_lossy.webp", false, planes + 4 * lossy_len + mib),
+        ("ff_lossy_alpha.webp", true, planes + 4 * alpha_vp8_len + 5 * 61 * 37 + tables(alph_len) + mib),
         ("ff_lossless_alpha.webp", true, 5 * 61 * 37 + tables(ll_len) + mib),
     ];
     for (file, a, scratch) in cases {
@@ -458,7 +458,8 @@ fn m1b_png_decode_in_place() {
     ];
     for (what, file, want, channels, alpha) in cases {
         let h = peek_header(&file).unwrap();
-        assert_eq!((h.format, h.channels, h.alpha, h.scratch_bytes), (Format::Png, channels, alpha, 1 << 20), "{what}");
+        let scratch = (1 << 20) + 16 * (8 * u64::from(w) + 1);
+        assert_eq!((h.format, h.channels, h.alpha, h.scratch_bytes), (Format::Png, channels, alpha, scratch), "{what}");
         assert_eq!(decode(&file, &Limits::default()).unwrap(), want, "{what}");
     }
     // Interlaced (Adam7) RGB decodes to the same pixels.

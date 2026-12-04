@@ -212,8 +212,9 @@ fn m1b_resize_identity() {
     let e = run(&r, "img = load(\"lines.png\")\nimg | resize(w=96) | check(changed_max(0))").unwrap_err();
     assert!(e.msg.contains("compares the image with itself"), "{e}");
     // No reservation: the budget the load needs is enough.
-    let file = fs::metadata(r.join("lines.png")).unwrap().len();
-    let lim = Limits { max_eval_bytes: 4 * 96 * 96 + (1 << 20) + file, ..Limits::default() };
+    let file = fs::read(r.join("lines.png")).unwrap();
+    let scratch = pigment_io::peek_header(&file).unwrap().scratch_bytes;
+    let lim = Limits { max_eval_bytes: 4 * 96 * 96 + scratch + file.len() as u64, ..Limits::default() };
     eval("img = load(\"lines.png\")\nimg | resize(96)", &Sandbox::new(&[&r]).unwrap(), &lim).unwrap();
 }
 

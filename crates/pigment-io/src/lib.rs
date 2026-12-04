@@ -88,12 +88,15 @@ fn jpeg_cap(px: u64) -> u64 {
 }
 
 /// Bytes an encoder may hold while encoding a `w` x `h` image, output included (measured
-/// bounds, decision 14): PNG and WebP 16 per pixel, JPEG its output cap; plus 1 MiB.
+/// bounds, decision 14, counting old and new buffer while one grows): PNG 17 per pixel, WebP
+/// 16, JPEG twice its output cap (the capped buffer, then its shrink to the file size); plus
+/// 1 MiB.
 pub fn encode_scratch(f: Format, w: u32, h: u32) -> u64 {
     let px = u64::from(w) * u64::from(h);
     match f {
-        Format::Png | Format::Webp => 16 * px + MIB,
-        Format::Jpeg => jpeg_cap(px) + MIB,
+        Format::Png => 17 * px + MIB,
+        Format::Webp => 16 * px + MIB,
+        Format::Jpeg => 2 * jpeg_cap(px) + MIB,
     }
 }
 

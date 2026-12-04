@@ -192,26 +192,40 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
 Codecs:
 - **JPEG decode: zune-jpeg 0.5.15, `std` only** (scalar, `forbid(unsafe_code)`), strict mode:
   a file that simply ends early fails. *Known limit (M1b review):* a file cut inside the image data and then closed with an EOI marker loads without error, with wrong pixels below the cut; detecting it would need a second entropy decoder. Refused: CMYK/YCCK (also Adobe
-  transform 0), 12-bit, arithmetic, lossless and hierarchical JPEG. **JPEG encode:
+  transform 0), RGB-coded (component ids R, G, B), 12-bit, arithmetic, lossless and
+  hierarchical JPEG, and more than 64 extended XMP segments (zune re-sorts them after every
+  marker: quadratic time). **JPEG encode:
   jpeg-encoder 0.7.1 without `simd`** (integer DCT), baseline, standard tables, always 4:4:4,
   default q90. **WebP: image-webp 0.2.5**, output lossless only; animated WebP refused.
 - **Input format by signature, output format by extension.** EXIF orientation and ICC are
   ignored.
+- **The JPEG header walk covers the whole file:** every segment to the first SOS, then the
+  segments between scans, to EOI, so APP14 and XMP after the SOF count too. Before the first
+  SOS, `FF 00`, RSTn, TEM and SOI where a segment belongs are refused (zune reads them
+  differently, so the walk could lose step with it). zune's copies of APP1/APP2/APP13
+  segments are reserved: 3 bytes per segment byte plus 256 per segment (M1b review).
 - **`peek_header` is an upper bound the codec must keep:** zune is capped at the header's
   size and must report the same size and components; image-webp must agree on size, alpha
   and "not animated". A VP8X chunk must be exactly 10 bytes and its canvas must equal the
   inner image. VP8L Huffman tables are reserved at `min(300 × chunk bytes, 3 GiB)` (a 3.8 MB
-  file peaked at 689 MB), so lossless WebPs over about 6 MB fail the default budget.
+  file peaked at 689 MB), so lossless WebPs over about 6 MB fail the default budget. WebP
+  chunk sizes are clamped to the bytes present. Lossy WebP reserves 4 bytes per chunk byte
+  (the last partition is read with `read_to_end`, then copied). PNG decode reserves 1 MiB
+  plus 16 rows of `8·w` bytes, plus 3 bytes per eXIf byte (png buffers it whole, then
+  clones it). A load reserves the file's length before reading it.
 - **After a JPEG decode every pixel must be opaque**, else `bad jpeg: image data ends before
   the last pixel`. The codec fuzz found files (a DQT inside the scan, then EOI) that zune
   accepts in strict mode while leaving the bottom unwritten.
-- **Encode scratch is reserved before encoding:** PNG `16·px + 1 MiB`, JPEG `6·px + 64 KiB +
-  1 MiB` with the output capped at `6·px + 64 KiB` (the plan's `6·px` was too small: a 1×1
-  JPEG is about 631 bytes), WebP `16·px + 1 MiB`. PNG and JPEG write into a capped buffer.
+- **Encode scratch is reserved before encoding:** PNG `17·px + 1 MiB` (noise measured 16.98
+  with old and new buffer counted), JPEG `2 × (6·px + 64 KiB) + 1 MiB` with the output capped
+  at `6·px + 64 KiB` (the plan's `6·px` was too small: a 1×1 JPEG is about 631 bytes), WebP
+  `16·px + 1 MiB`. PNG and JPEG write into a capped buffer. Every encoded file is shrunk to
+  its length before it is held (twice the JPEG cap covers the shrink), and the budget
+  charges the buffer's capacity.
 - **`save(img, path, [quality])`:** quality 1..100 for `.jpg`/`.jpeg` only. A `.jpg` with any
   pixel that is not fully opaque is an error (no silent compositing). The `wrote` line marks
   lossy files.
-- **Every codec call runs under `catch_unwind`;** codec error text is cut at 80 characters.
+- **Every codec call runs under `catch_unwind`;** codec error text is put on one line, without zune's Debug quotes, and cut at 80 characters.
   The JPEG header walk is stricter than zune (any non-`FF` byte where a marker belongs is an
   error). The PNG header also reads `tRNS`. PNG decodes into one `w·h·4` buffer.
 - **IJG licence:** a cargo-deny exception for jpeg-encoder only, text in NOTICE.

@@ -26,7 +26,7 @@ pub(crate) fn decode_png(bytes: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String
         (ColorType::Rgb, BitDepth::Eight) => 3,
         (ColorType::GrayscaleAlpha, BitDepth::Eight) => 2,
         (ColorType::Grayscale, BitDepth::Eight) => 1,
-        (c, d) => return Err(format!("bad png: decoded as {c:?} {d:?}")),
+        _ => return Err("bad png: decoder did not expand to 8-bit samples".into()),
     };
     if (frame.width, frame.height) != (w, h) || frame.buffer_size() != n * channels {
         return Err(format!("bad png: first frame is not {w}x{h}"));
@@ -115,7 +115,11 @@ impl CappedVec {
         self.buf.capacity()
     }
 
-    pub fn into_inner(self) -> Vec<u8> {
+    /// The bytes written, in a buffer no larger than they are: the budget counts the length,
+    /// so the reserved capacity must not stay allocated. Shrinking briefly holds the old and the
+    /// new buffer; the caller's encode scratch covers that.
+    pub fn into_inner(mut self) -> Vec<u8> {
+        self.buf.shrink_to_fit();
         self.buf
     }
 }
@@ -134,11 +138,25 @@ impl Write for CappedVec {
     }
 }
 
-/// `"{what}: {err}"` with the library's error text cut to 80 characters at a char boundary.
+/// `"{what}: {err}"` with the library's error text on one line (runs of whitespace and
+/// control characters become one space) and cut to 80 characters at a char boundary.
 fn lib_err(what: &str, err: impl std::fmt::Display) -> String {
     let text = err.to_string();
+    let text = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty());
+    let text = text.collect::<Vec<_>>().join(" ");
     let cut = text.char_indices().nth(80).map_or(text.len(), |(i, _)| i);
     format!("{what}: {}", &text[..cut])
+}
+
+/// zune's error text: its `Display` is its `Debug`, which quotes and escapes plain messages,
+/// so those are taken as they are.
+fn zune_err(e: zune_jpeg::errors::DecodeErrors) -> String {
+    use zune_jpeg::errors::DecodeErrors;
+    match e {
+        DecodeErrors::Format(s) => lib_err("bad jpeg", s),
+        DecodeErrors::FormatStatic(s) => lib_err("bad jpeg", s),
+        e => lib_err("bad jpeg", e),
+    }
 }
 
 /// Decodes a JPEG to RGBA8 with zune-jpeg: scalar code only, strict mode (truncated files
@@ -173,7 +191,7 @@ pub(crate) fn decode_jpeg(
     dec.decode_headers().map_err(|e| match e {
         // zune found a frame larger than the bound: not the frame the header walk found.
         DecodeErrors::Format(s) if s.starts_with("Image width ") || s.starts_with("Image height ") => differs(),
-        e => lib_err("bad jpeg", e),
+        e => zune_err(e),
     })?;
     let (w, h) = dec.dimensions().ok_or("bad jpeg: no frame header (SOF) found")?;
     let comps = dec.info().ok_or("bad jpeg: no frame header (SOF) found")?.components;
@@ -181,18 +199,27 @@ pub(crate) fn decode_jpeg(
     if expect.is_some_and(|nf| (w, h, comps) != (max_w, max_h, nf)) {
         return Err(differs());
     }
+    // The header walk refuses these first; this holds zune to it.
+    let coded = |what: &str| format!("unsupported jpeg: {what}-coded; convert it to standard RGB JPEG first");
     match dec.input_colorspace() {
-        Some(ColorSpace::YCbCr | ColorSpace::Luma | ColorSpace::RGB) => {}
-        other => return Err(format!("unsupported jpeg: {other:?} colour")),
+        Some(ColorSpace::YCbCr | ColorSpace::Luma) => {}
+        Some(ColorSpace::RGB) => return Err(coded("RGB")),
+        Some(ColorSpace::CMYK) if comps == 3 => return Err(coded("RGB")),
+        Some(ColorSpace::CMYK) => return Err(coded("CMYK")),
+        Some(ColorSpace::YCCK) => return Err(coded("YCCK")),
+        _ => return Err("unsupported jpeg: unknown colour space".into()),
     }
     let n = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)).ok_or("bad jpeg: image too large")?;
     if dec.output_buffer_size() != Some(n) {
         return Err(format!("bad jpeg: output size differs from {w}x{h} RGBA"));
     }
     let mut px = vec![0; n];
-    dec.decode_into(&mut px).map_err(|e| lib_err("bad jpeg", e))?;
-    // Every pixel zune writes is opaque. At a stray marker inside the scan data followed by
-    // EOI it stops and returns Ok, leaving the rest of the (zeroed) buffer unwritten.
+    dec.decode_into(&mut px).map_err(zune_err)?;
+    // Every pixel zune writes is opaque. At a setup marker (DQT, DHT, ...) inside the scan
+    // data followed by EOI it stops and returns Ok, leaving the rest of the (zeroed) buffer
+    // unwritten. Known limit: at an EOI inside the scan data it decodes the missing MCUs from
+    // zero bits and writes every pixel, so a file cut there and closed with EOI loads with
+    // wrong pixels below the cut, and nothing in zune's API shows it.
     if px.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
         return Err("bad jpeg: image data ends before the last pixel".into());
     }
@@ -275,5 +302,7 @@ pub fn encode_webp(img: &Image) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::new();
     WebPEncoder::new(&mut out).encode(img.as_rgba8(), w, h, ColorType::Rgba8).map_err(|e| lib_err("webp encode", e))?;
+    // The budget counts the length; the doubling capacity must not stay allocated.
+    out.shrink_to_fit();
     Ok(out)
 }

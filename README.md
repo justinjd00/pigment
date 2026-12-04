@@ -161,7 +161,10 @@ takes its points as positional `x,y` pairs (x strictly increasing, 0..255), so i
 be given by name: `curves(img, 0,0, 128,150, 255,255, mask=m)`.
 
 `load` picks the format from the file's signature. EXIF orientation and ICC profiles are
-ignored; CMYK, 12-bit, arithmetic and lossless JPEGs and animated WebPs are refused. `save`
+ignored; CMYK, RGB-coded, 12-bit, arithmetic and lossless JPEGs and animated WebPs are
+refused. *Known limit:* a JPEG cut inside its image data and then closed with an end marker
+(EOI) loads without error, with wrong pixels below the cut; a JPEG that simply ends early
+fails. `save`
 writes PNG and lossless WebP exactly. JPEG is lossy: baseline 4:4:4 at `quality` 1..100
 (default 90, `.jpg`/`.jpeg` only), the report's `wrote` line says so, and an image with any
 pixel that is not fully opaque cannot be saved as JPEG (save it as `.png` or `.webp`).
