@@ -10,6 +10,13 @@ mod sandbox;
 pub use codec::{decode_png, encode_png};
 pub use sandbox::{Sandbox, StagedWrite, io_msg, normalize_path};
 
+/// Raw codec entry points, exposed only for the determinism tests (`det_*`). Not a stable
+/// API: `load` and `save` will reach these codecs through a checked layer.
+#[doc(hidden)]
+pub mod det {
+    pub use crate::codec::{CappedVec, WEBP_MAX_SIDE, decode_jpeg_raw, decode_webp_raw, encode_jpeg, encode_webp};
+}
+
 use pigment_core::{Image, Limits};
 
 const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];

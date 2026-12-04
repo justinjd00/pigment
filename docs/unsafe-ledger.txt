@@ -1,4 +1,7 @@
 bitflags 2.13.2
 crc32fast 1.5.6
 flate2 1.1.11
+jpeg-encoder 0.7.1
+libm 0.2.16
 simd-adler32 0.3.10
+zune-jpeg 0.5.15

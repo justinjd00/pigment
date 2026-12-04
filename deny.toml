@@ -2,6 +2,8 @@
 [licenses]
 allow = ["MIT", "Apache-2.0", "Zlib", "0BSD", "CC0-1.0", "MIT-0"]
 confidence-threshold = 0.9
+# jpeg-encoder's forward DCT is IJG-derived; its terms are reproduced in NOTICE.
+exceptions = [{ allow = ["IJG"], crate = "jpeg-encoder" }]
 
 [bans]
 multiple-versions = "allow"

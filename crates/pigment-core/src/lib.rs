@@ -7,6 +7,7 @@ pub mod check;
 pub mod edit;
 pub mod fixtures;
 mod image;
+pub mod kernel;
 mod limits;
 mod mask;
 pub mod select;

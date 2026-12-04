@@ -26,6 +26,8 @@ jobs:
       # The golden tests compare outputs byte-for-byte with committed files, so a pass on
       # both runners proves the output is identical on Windows and Linux.
       - run: cargo test --workspace --locked
+      # Kernel tables and codecs again with optimizations on: debug and release must agree.
+      - run: cargo test --release --locked --workspace det_
       - run: cargo build --release --locked -p pigment
       - name: Binary size
         shell: bash

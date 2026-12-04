@@ -2,7 +2,8 @@
 """CI guards for Pigment's hard rules. Run from the repo root.
 
   python scripts/check.py ledger [--write]  shipped deps that contain `unsafe` == docs/unsafe-ledger.txt
-  python scripts/check.py lint              no shell / network APIs in our sources or deps
+  python scripts/check.py lint              no shell / network APIs in our sources or deps,
+                                            and no codec SIMD feature (it would bring `unsafe` back)
 """
 import json
 import pathlib
@@ -13,6 +14,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LEDGER = ROOT / "docs" / "unsafe-ledger.txt"
 UNSAFE = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|extern\b|trait\b)")
+# Features that compile `unsafe` SIMD code into codecs that are `forbid(unsafe_code)` without them.
+BANNED_FEATURES = {"zune-jpeg": {"x86", "neon", "portable_simd"}, "jpeg-encoder": {"simd"}}
 BANNED_CRATES = {"tokio", "hyper", "reqwest", "ureq", "curl", "async-std", "mio", "socket2"}
 BANNED_API = re.compile(r"process::Command|Command::new|TcpStream|TcpListener|UdpSocket|std::net\b")
 
@@ -46,8 +49,20 @@ def ledger():
     return "\n".join(rows) + "\n"
 
 
-def lint():
+def feature_leaks():
+    """Banned features that cargo's resolver turned on, for any crate in the workspace graph."""
+    meta = json.loads(cargo("metadata", "--locked", "--format-version", "1"))
+    names = {p["id"]: p["name"] for p in meta["packages"]}
     errors = []
+    for node in meta["resolve"]["nodes"]:
+        name = names[node["id"]]
+        for feat in sorted(BANNED_FEATURES.get(name, set()) & set(node["features"])):
+            errors.append(f"dependency '{name}' has feature '{feat}' enabled; it compiles `unsafe` SIMD code in")
+    return errors
+
+
+def lint():
+    errors = feature_leaks()
     for f in sorted(ROOT.glob("crates/*/src/**/*.rs")):
         for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if BANNED_API.search(line):
@@ -75,7 +90,7 @@ def main():
         return 0
     if cmd == "lint":
         errs = lint()
-        print("\n".join(errs) if errs else "no shell/network APIs")
+        print("\n".join(errs) if errs else "no shell/network APIs, no codec SIMD features")
         return 1 if errs else 0
     print(__doc__)
     return 2

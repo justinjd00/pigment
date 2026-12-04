@@ -137,6 +137,9 @@ without review ([docs/unsafe-ledger.txt](docs/unsafe-ledger.txt)):
 | `simd-adler32` | SIMD Adler-32 for zlib streams. Same reasoning. |
 | `flate2` | zlib wrapper used by `png`. Pigment uses its pure-Rust `miniz_oxide` backend; the `unsafe` sits in buffer handling and the unused C-backend FFI layer. |
 | `bitflags` | `unsafe impl` for optional `bytemuck` traits, compiled out here. |
+| `zune-jpeg` | JPEG decoder. `unsafe` only in the AVX2/NEON paths behind the `x86`/`neon` features, which are off; with them off the crate is `forbid(unsafe_code)` (lib.rs:163). CI fails if any crate turns them on. |
+| `jpeg-encoder` | JPEG encoder. `unsafe` only in `src/avx2`, behind `simd`, which is off; `forbid(unsafe_code)` otherwise (lib.rs:26). CI fails if any crate turns `simd` on. |
+| `libm` | Pure-Rust maths. `read_volatile` to raise FP flags, unchecked indexing in release (`i!`, math/mod.rs), bit casts. If any crate enables `arch`: x86 `sqrtsd` asm and cpuid-dispatched `fma`, both correctly rounded. Pigment calls libm only while building tables. |
 
 ## Determinism
 

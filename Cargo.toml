@@ -14,6 +14,10 @@ pigment-core = { path = "crates/pigment-core" }
 pigment-io = { path = "crates/pigment-io" }
 png = "=0.18.1"
 dunce = "=1.0.5"
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
+jpeg-encoder = { version = "=0.7.1", default-features = false, features = ["std"] }
+image-webp = { version = "=0.2.5", default-features = false }
+libm = { version = "=0.2.16", default-features = false }
 
 [profile.release]
 opt-level = 3

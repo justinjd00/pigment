@@ -11,6 +11,9 @@ rust-version.workspace = true
 pigment-core.workspace = true
 png.workspace = true
 dunce.workspace = true
+zune-jpeg.workspace = true
+jpeg-encoder.workspace = true
+image-webp.workspace = true
 
 [dev-dependencies]
 miniz_oxide = "0.8"
