@@ -1,10 +1,10 @@
 //! M1b kernels at the pixel level: the banded, tiled, threaded engine against a plain serial
 //! reference, exactness properties, degenerate sizes and the `Work` budget.
 
-use pigment_core::Image;
 use pigment_core::fixtures::Rng;
-use pigment_core::kernel::tables::{K, Taps, resize_taps};
-use pigment_core::kernel::{Work, premultiply, resize, resize_work, unpremultiply};
+use pigment_core::kernel::tables::{K, Taps, gauss_taps, resize_taps, taps_bound};
+use pigment_core::kernel::{Work, blur, blur_work, premultiply, resize, resize_work, sharpen, unpremultiply};
+use pigment_core::{Image, Mask, Rect, edit};
 
 // ---- serial reference: whole-image passes, no bands, no tiles (the prototype's math) ----
 
@@ -71,7 +71,65 @@ fn ref_resize(img: &Image, dw: u32, dh: u32) -> Vec<u8> {
     post(&b)
 }
 
+fn ref_gauss(img: &Image, sigma: u32) -> Vec<u16> {
+    let (w, h) = (img.width(), img.height());
+    v_pass(&h_pass(&pre(img), w as usize, &gauss_taps(w, sigma)), w as usize, &gauss_taps(h, sigma))
+}
+
+fn div_round(n: i64, d: i64) -> i64 {
+    (2 * n + d).div_euclid(2 * d)
+}
+
+/// The last pass of blur and sharpen: outside the mask the source pixel, inside `f`.
+fn ref_last(img: &Image, sigma: u32, mask: &Mask, f: impl Fn([u8; 4], [u16; 4]) -> [u8; 4]) -> Vec<u8> {
+    let b = ref_gauss(img, sigma);
+    let src = img.as_rgba8().as_chunks::<4>().0;
+    let blurred = b.as_chunks::<4>().0;
+    (0..src.len()).flat_map(|i| if mask.bits()[i] { f(src[i], blurred[i]) } else { src[i] }).collect()
+}
+
+fn ref_blur(img: &Image, sigma: u32, mask: &Mask) -> Vec<u8> {
+    ref_last(img, sigma, mask, |s, p| {
+        let o = unpremultiply(p);
+        if s[3] == 0 && o[3] == 0 { s } else { o }
+    })
+}
+
+fn ref_sharpen(img: &Image, amount: u32, sigma: u32, threshold: u8, mask: &Mask) -> Vec<u8> {
+    ref_last(img, sigma, mask, |s, p| {
+        let pa = u64::from(p[3]);
+        if pa == 0 || s[3] == 0 {
+            return s;
+        }
+        let mut o = s;
+        for c in 0..3 {
+            let u = (2 * u64::from(p[c].min(p[3])) * 65025 + pa) / (2 * pa);
+            let d = i64::from(s[c]) * 255 - u as i64;
+            if d.abs() >= i64::from(threshold) * 255 {
+                o[c] = (i64::from(s[c]) + div_round(i64::from(amount) * d, 25500)).clamp(0, 255) as u8;
+            }
+        }
+        o
+    })
+}
+
 // ---- helpers ----
+
+fn run_blur(img: &Image, sigma: u32, mask: &Mask, threads: usize) -> Image {
+    blur(img, sigma, mask, threads, &blur_work(img.width(), img.height(), sigma))
+}
+
+fn run_sharpen(img: &Image, amount: u32, sigma: u32, threshold: u8, mask: &Mask, threads: usize) -> Image {
+    sharpen(img, amount, sigma, threshold, mask, threads, &blur_work(img.width(), img.height(), sigma))
+}
+
+fn full(img: &Image) -> Mask {
+    Mask::full(img.width(), img.height())
+}
+
+fn taps_capacity(t: &Taps) -> u64 {
+    4 * (t.start.capacity() + t.len.capacity() + t.off.capacity() + t.w.capacity()) as u64
+}
 
 fn noise(w: u32, h: u32, seed: u64) -> Image {
     let mut rng = Rng::new(seed);
@@ -198,7 +256,200 @@ fn m1b_work_covers_allocations() {
         let r = std::panic::catch_unwind(|| resize(&tiny, 3000, 1000, 1, &small));
         assert!(r.is_err(), "an undersized Work must trip the debug assertion");
     }
+    // blur and sharpen: the largest sigma on thin images, both thread counts.
+    for threads in [1, 16] {
+        for (w, h) in [(1, 3000), (3000, 1), (1, 1), (130, 7)] {
+            let img = noise(w, h, 5);
+            run_blur(&img, 2000, &full(&img), threads);
+            run_sharpen(&img, 1000, 2000, 0, &full(&img), threads);
+        }
+    }
+    // Tables fit their bounds by capacity, for every sigma and around the border cases.
+    for sigma in 30..=2000u32 {
+        let r = (3 * sigma).div_ceil(100);
+        for n in [1, 2, r, 2 * r + 1, 2 * r + 2, 1000] {
+            let t = gauss_taps(n, sigma);
+            for o in 0..n as usize {
+                let sum: i64 = t.weights(o).iter().map(|&x| i64::from(x)).sum();
+                assert!(sum == 1 << K && t.start[o] + t.len[o] <= n, "gauss n={n} sigma={sigma} position {o}");
+            }
+            let bound = 12 * u64::from(n) + 4 * u64::from(2 * r + 1).pow(2);
+            assert!(taps_capacity(&t) <= bound, "gauss n={n} sigma={sigma}: {} > {bound}", taps_capacity(&t));
+        }
+    }
+    for (src, dst) in [(32768, 1), (1, 32768), (32767, 32768), (100, 33), (7, 3), (3, 7), (96, 37)] {
+        let t = resize_taps(src, dst);
+        assert!(taps_capacity(&t) <= taps_bound(src, dst), "lanczos3 {src}->{dst}");
+    }
+    let b = blur_work(1000, 500, 150);
+    assert_eq!((b.out, b.inter, b.tables), (4 * 500_000, 8 * 500_000, 12 * 1500 + 8 * 11 * 11));
     let w = resize_work(4000, 3000, 2000, 1500);
     assert_eq!((w.out, w.inter), (4 * 2000 * 1500, 8 * 2000 * 3000));
     assert_eq!(resize_work(4000, 3000, 2000, 3000).inter, 0);
+}
+
+/// A mask with bits in the later bands of a 517x300 image (bands of 127 rows).
+fn late_mask() -> Mask {
+    let mut m = Mask::from_rect(517, 300, Rect { x: 5, y: 150, w: 400, h: 140 }).unwrap();
+    m = m.or(&Mask::from_rect(517, 300, Rect { x: 300, y: 0, w: 217, h: 20 }).unwrap());
+    m
+}
+
+#[test]
+fn m1b_blur_sharpen_match_reference() {
+    let img = noise(517, 300, 11);
+    let m = late_mask();
+    for sigma in [30, 150, 777] {
+        let want = ref_blur(&img, sigma, &full(&img));
+        let want_m = ref_blur(&img, sigma, &m);
+        let want_s = ref_sharpen(&img, 150, sigma, 3, &m);
+        for threads in [1, 16] {
+            assert!(
+                run_blur(&img, sigma, &full(&img), threads).as_rgba8() == want.as_slice(),
+                "blur {sigma} {threads}"
+            );
+            assert!(
+                run_blur(&img, sigma, &m, threads).as_rgba8() == want_m.as_slice(),
+                "masked blur {sigma} {threads}"
+            );
+            let got = run_sharpen(&img, 150, sigma, 3, &m, threads);
+            assert!(got.as_rgba8() == want_s.as_slice(), "sharpen {sigma} {threads}");
+        }
+    }
+    let opaque = Image::from_rgba8(
+        517,
+        300,
+        img.as_rgba8().iter().enumerate().map(|(i, &v)| if i % 4 == 3 { 255 } else { v }).collect(),
+    )
+    .unwrap();
+    let want = ref_sharpen(&opaque, 1000, 100, 0, &full(&opaque));
+    assert!(run_sharpen(&opaque, 1000, 100, 0, &full(&opaque), 7).as_rgba8() == want.as_slice());
+}
+
+#[test]
+fn m1b_blur_flat_stays_flat() {
+    for a in [1u8, 128, 255] {
+        for c in [[0, 0, 0], [7, 200, 33], [255, 255, 255]] {
+            let flat = Image::filled(40, 30, [c[0], c[1], c[2], a]);
+            for sigma in [30, 34, 35, 150, 2000] {
+                assert!(run_blur(&flat, sigma, &full(&flat), 2) == flat, "{c:?} alpha {a} sigma {sigma}");
+                assert!(run_sharpen(&flat, 300, sigma, 0, &full(&flat), 2) == flat, "sharpen {c:?} alpha {a}");
+            }
+        }
+    }
+}
+
+#[test]
+fn m1b_sharpen_threshold() {
+    // By hand: 3x1 opaque grey 0 | 100 | 0, sigma 0.30 px (r = 1). The blurred middle is
+    // 100 * (1 - 2g) with g = q[0] / 2^22 ~ 0.0038, so it is about 99.23: the difference is
+    // 0.77 * 255 premultiplied steps, and amount 100 adds round(0.77) = 1. The edges blur
+    // to about 0.39 and their sharpened value rounds back to 0.
+    let img = Image::from_rgba8(3, 1, [0, 0, 0, 255, 100, 100, 100, 255, 0, 0, 0, 255].to_vec()).unwrap();
+    let g = i64::from(gauss_taps(3, 30).weights(1)[0]);
+    let mid = (25500 * ((1 << K) - 2 * g) + (1 << (K - 1))) >> K; // the blurred middle, premultiplied
+    assert_eq!(div_round(100 * (25500 - mid), 25500), 1);
+    let out = run_sharpen(&img, 100, 30, 0, &full(&img), 1);
+    assert_eq!(out.as_rgba8(), [0, 0, 0, 255, 101, 101, 101, 255, 0, 0, 0, 255]);
+    // amount 300 triples the push.
+    let out = run_sharpen(&img, 300, 30, 0, &full(&img), 1);
+    assert_eq!(out.pixel(1, 0), [102, 102, 102, 255]);
+    // The middle differs from its blur by under 1 level: threshold 1 leaves everything.
+    assert!(run_sharpen(&img, 300, 30, 1, &full(&img), 1) == img);
+
+    let img = noise(300, 200, 9);
+    // Contrast below threshold * 255 leaves pixels untouched: a high threshold is the identity.
+    assert!(run_sharpen(&img, 1000, 300, 255, &full(&img), 4) == img);
+    // amount 0 is the identity.
+    assert!(run_sharpen(&img, 0, 150, 0, &full(&img), 4) == img);
+    // Alpha never changes.
+    let out = run_sharpen(&img, 1000, 150, 0, &full(&img), 4);
+    assert!(out.as_rgba8().iter().zip(img.as_rgba8()).skip(3).step_by(4).all(|(a, b)| a == b));
+    assert!(out != img, "sharpen at amount 1000 must change a noise image");
+    // Every unchanged channel is either below the threshold or rounds to no change.
+    let t = run_sharpen(&img, 100, 150, 40, &full(&img), 4);
+    assert!(t.as_rgba8() == ref_sharpen(&img, 100, 150, 40, &full(&img)).as_slice());
+}
+
+#[test]
+fn m1b_alpha0_bytes_kept() {
+    // Garbage RGB under alpha 0 everywhere: blur and sharpen change nothing.
+    let mut rng = Rng::new(77);
+    let data: Vec<u8> =
+        (0..60 * 40).flat_map(|_| [rng.below(256) as u8, rng.below(256) as u8, rng.below(256) as u8, 0]).collect();
+    let clear = Image::from_rgba8(60, 40, data).unwrap();
+    for sigma in [30, 150, 2000] {
+        assert!(run_blur(&clear, sigma, &full(&clear), 3) == clear);
+        assert!(run_sharpen(&clear, 500, sigma, 0, &full(&clear), 3) == clear);
+    }
+    // Mixed: wherever the source and the blurred alpha are both 0, the source bytes stay;
+    // sharpen keeps every alpha-0 pixel.
+    let mut img = noise(120, 90, 13);
+    for y in 20..70 {
+        for x in 30..90 {
+            let p = img.pixel(x, y);
+            img.set_pixel(x, y, [p[0], p[1], p[2], 0]);
+        }
+    }
+    let b = run_blur(&img, 150, &full(&img), 2);
+    let s = run_sharpen(&img, 500, 150, 0, &full(&img), 2);
+    let (src, b, s) =
+        (img.as_rgba8().as_chunks::<4>().0, b.as_rgba8().as_chunks::<4>().0, s.as_rgba8().as_chunks::<4>().0);
+    let mut kept = 0;
+    for i in 0..src.len() {
+        if src[i][3] == 0 {
+            assert_eq!(s[i], src[i]);
+            if b[i][3] == 0 {
+                assert_eq!(b[i], src[i]);
+                kept += 1;
+            }
+        }
+    }
+    assert!(kept > 0, "the test image must have alpha-0 pixels that stay alpha 0");
+}
+
+#[test]
+fn m1b_blur_degenerate_sizes() {
+    for (w, h) in [(1, 1), (1, 300), (300, 1), (2, 2)] {
+        let img = noise(w, h, u64::from(w * 3 + h));
+        for sigma in [30, 2000] {
+            for n in [w, h] {
+                if n == 1 {
+                    assert_eq!(gauss_taps(1, sigma).weights(0), [1 << K]);
+                }
+            }
+            let t = gauss_taps(w.max(h), sigma);
+            assert!((0..w.max(h) as usize).all(|o| t.weights(o).iter().map(|&x| i64::from(x)).sum::<i64>() == 1 << K));
+            assert!(run_blur(&img, sigma, &full(&img), 3).as_rgba8() == ref_blur(&img, sigma, &full(&img)).as_slice());
+            let want = ref_sharpen(&img, 250, sigma, 0, &full(&img));
+            assert!(run_sharpen(&img, 250, sigma, 0, &full(&img), 3).as_rgba8() == want.as_slice());
+        }
+    }
+    // A single pixel blurs to itself.
+    let one = Image::filled(1, 1, [9, 99, 199, 77]);
+    assert!(run_blur(&one, 2000, &full(&one), 1) == one);
+}
+
+/// About 0.5 MP, 8 row bands: every kernel gives the same bytes at 1, 2 and 16 threads.
+#[test]
+fn m1b_threads_kernels_same_bytes() {
+    let img = noise(1000, 524, 21);
+    let m = Mask::from_rect(1000, 524, Rect { x: 10, y: 300, w: 980, h: 200 }).unwrap();
+    let all = full(&img);
+    let run = |t: usize| {
+        vec![
+            edit::palette_map(&img, &[[0, 0, 0, 255], [255, 255, 255, 255]], &all, t),
+            edit::palette_map(&img, &[[255, 0, 0, 255], [0, 0, 255, 255]], &m, t),
+            run_resize(&img, 601, 315, t),
+            run_resize(&img, 1203, 700, t),
+            run_blur(&img, 150, &all, t),
+            run_blur(&img, 300, &m, t),
+            run_sharpen(&img, 150, 100, 2, &all, t),
+            run_sharpen(&img, 100, 200, 0, &m, t),
+        ]
+    };
+    let want = run(1);
+    for t in [2, 16] {
+        assert!(run(t) == want, "{t} threads");
+    }
 }

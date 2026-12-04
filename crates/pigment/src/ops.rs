@@ -55,6 +55,7 @@ pub(crate) const OPS: &[Op] = &[
     Op { name: "all", params: &[p("img", Opt)], run: op_all },
     Op { name: "alpha", params: &[p("img", Req), p("min", Int(1)), p("max", Int(255))], run: op_alpha },
     Op { name: "bbox", params: &[p("x", Req), p("y", Req), p("w", Req), p("h", Req)], run: op_bbox },
+    Op { name: "blur", params: &[p("img", Req), p("sigma", Req), p("mask", Opt)], run: op_blur },
     Op { name: "changed_max", params: &[p("n", Req)], run: op_changed_max },
     Op { name: "check", params: &[p("img", Req), p("checks", Rest), p("base", Opt)], run: op_check },
     Op { name: "color", params: &[p("img", Req), p("color", Req), p("tol", Int(0))], run: op_color },
@@ -80,6 +81,11 @@ pub(crate) const OPS: &[Op] = &[
     Op { name: "recolor", params: &[p("img", Req), p("mask", Req), p("to", Req)], run: op_recolor },
     Op { name: "resize", params: &[p("img", Req), p("w", Opt), p("h", Opt)], run: op_resize },
     Op { name: "save", params: &[p("img", Req), p("path", Req), p("quality", Opt)], run: op_save },
+    Op {
+        name: "sharpen",
+        params: &[p("img", Req), p("amount", Int(100)), p("sigma", Int(100)), p("threshold", Int(0)), p("mask", Opt)],
+        run: op_sharpen,
+    },
     Op { name: "shrink", params: &[p("mask", Req), p("n", Int(1))], run: op_shrink },
     Op { name: "size_eq", params: &[p("w", Req), p("h", Req)], run: op_size_eq },
     Op { name: "unchanged_outside", params: &[p("mask", Req)], run: op_unchanged_outside },
@@ -468,19 +474,82 @@ fn op_recolor(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     Ok(Value::Image(ctx.hold_image(out)))
 }
 
+/// The optional mask argument `i` sized to `img` (all of it when left out), and its label
+/// for the report: `" <label>"` when given, `""` otherwise.
+fn opt_mask(ctx: &Ctx, a: &Args, i: usize, img: &Image) -> Result<(MaskV, String), Error> {
+    let (ms, label) = match &a.slots[i] {
+        Some(_) => {
+            let s = a.mask_slot(i)?;
+            (s.clone(), format!(" {}", s.label))
+        }
+        None => {
+            let all = Value::Shape(Shape { rect: None, inverted: false });
+            (Slot { value: all, span: a.span, label: "all()".into() }, String::new())
+        }
+    };
+    Ok((resolve(ctx, a, &ms, img.width(), img.height())?, label))
+}
+
 fn op_palette_map(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
     let pal = a.palette(1)?;
-    let ms = match &a.slots[2] {
-        Some(_) => a.mask_slot(2)?.clone(),
-        None => {
-            Slot { value: Value::Shape(Shape { rect: None, inverted: false }), span: a.span, label: "all()".into() }
-        }
-    };
-    let m = resolve(ctx, a, &ms, img.v.width(), img.v.height())?;
+    let (m, _) = opt_mask(ctx, a, 2, &img.v)?;
     a.reserve(ctx, rgba_bytes(img.v.width(), img.v.height()))?;
     let out = edit::palette_map(&img.v, &pal, &m.v, ctx.limits.max_threads);
     ctx.lines.push(format!("l{} palette_map: {}", a.line(), changed_text(&img.v, &out)));
+    Ok(Value::Image(ctx.hold_image(out)))
+}
+
+/// `sigma` in hundredths of a pixel, 30..=2000; below 30 the error teaches the unit.
+fn sigma(a: &Args, i: usize) -> Result<u32, Error> {
+    let s = a.slot(i);
+    if let Value::Int(n) = s.value
+        && (0..30).contains(&n)
+    {
+        return Err(Error::script(
+            s.span,
+            format!(
+                "{}: sigma={n} is 0.{n:02} px, too small to change an 8-bit image; sigma is in hundredths of a \
+                 pixel (sigma=150 is 1.5 px)",
+                a.op
+            ),
+        ));
+    }
+    Ok(a.int_in(i, "sigma", 30, 2000)? as u32)
+}
+
+/// "sigma=150 (1.50 px)"
+fn sigma_text(sigma: u32) -> String {
+    format!("sigma={sigma} ({}.{:02} px)", sigma / 100, sigma % 100)
+}
+
+fn op_blur(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let img = a.image(0, "img")?;
+    let s = sigma(a, 1)?;
+    let (m, label) = opt_mask(ctx, a, 2, &img.v)?;
+    let work = kernel::blur_work(img.v.width(), img.v.height(), s);
+    a.reserve(ctx, work.bytes())?;
+    let out = kernel::blur(&img.v, s, &m.v, ctx.limits.max_threads, &work);
+    ctx.lines.push(format!("l{} blur{label} {}: {}", a.line(), sigma_text(s), changed_text(&img.v, &out)));
+    Ok(Value::Image(ctx.hold_image(out)))
+}
+
+fn op_sharpen(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let img = a.image(0, "img")?;
+    let amount = a.int_in(1, "amount", 0, 1000)? as u32;
+    let s = sigma(a, 2)?;
+    let threshold = a.u8(3, "threshold")?;
+    let (m, label) = opt_mask(ctx, a, 4, &img.v)?;
+    let work = kernel::blur_work(img.v.width(), img.v.height(), s);
+    a.reserve(ctx, work.bytes())?;
+    let out = kernel::sharpen(&img.v, amount, s, threshold, &m.v, ctx.limits.max_threads, &work);
+    let detail = format!(
+        "{label}{} {}{}",
+        non_default(a, &[(1, "amount", 100)]),
+        sigma_text(s),
+        non_default(a, &[(3, "threshold", 0)])
+    );
+    ctx.lines.push(format!("l{} sharpen{detail}: {}", a.line(), changed_text(&img.v, &out)));
     Ok(Value::Image(ctx.hold_image(out)))
 }
 

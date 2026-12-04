@@ -1,0 +1,10 @@
+ok
+ l1 load lines.png 96x96
+ l2 load flats.png 64x64
+ l3 load step.png 16x4
+ l4 blur sigma=150 (1.50 px): 3352 px changed in 6,6,84,84
+ l5 blur sigma=150 (1.50 px): 1584 px changed in 0,0,64,64
+ l6 blur sigma=30 (0.30 px): 8 px changed in 7,0,2,4
+ wrote lines_blur150.png 96x96
+ wrote flats_blur150.png 64x64
+ wrote step_blur30.png 16x4

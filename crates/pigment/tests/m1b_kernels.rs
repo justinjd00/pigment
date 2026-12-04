@@ -90,26 +90,31 @@ fn run_t(name: &str, script: &str, lim: &Limits, outs: &[&str]) -> (String, Vec<
     (text, files)
 }
 
-fn same_for_all_threads(name: &str, script: &str, outs: &[&str]) {
-    let (want, want_files) = run_t(&format!("{name}_1"), script, &limits(1), outs);
-    assert!(want.starts_with("ok\n"), "{want}");
-    assert!(want_files.iter().all(|f| !f.is_empty()), "{name}: an output is missing");
-    for t in [2, 16] {
-        let (got, got_files) = run_t(&format!("{name}_{t}"), script, &limits(t), outs);
-        assert_eq!(got, want, "{name}: report differs at {t} threads");
-        assert!(got_files == want_files, "{name}: file bytes differ at {t} threads");
-    }
-}
-
+/// The report (with every op's changed count and box) is the same at 1, 2 and 16 threads.
+/// File bytes per thread count are compared at the kernel level (pigment-core
+/// `m1b_threads_kernels_same_bytes`), because encoding nine 0.5 MP PNGs three times takes
+/// half a minute in a debug build.
 #[test]
 fn m1b_threads_1_vs_n_same_bytes() {
     let script = "img = load(\"big.png\")\n\
                   img | palette_map(palette(#000000, #ffffff)) | save(\"pm.png\")\n\
-                  img | palette_map(palette(#ff0000, #00ff00, #0000ff), bbox(30, 50, 901, 400)) | save(\"pm_mask.png\")\n\
-                  img | resize(w=601) | save(\"rs_down.png\")\n\
-                  img | resize(1203, 700) | save(\"rs_up.png\")\n\
-                  img | resize(h=300) | save(\"rs_h.png\")";
-    same_for_all_threads("pm", script, &["pm.png", "pm_mask.png", "rs_down.png", "rs_up.png", "rs_h.png"]);
+                  img | palette_map(palette(#ff0000, #00ff00, #0000ff), bbox(30, 50, 901, 400))\n\
+                  img | resize(w=601)\n\
+                  img | resize(1203, 700)\n\
+                  img | resize(h=300) | save(\"rs_h.png\")\n\
+                  img | blur(150)\n\
+                  img | blur(sigma=300, mask=bbox(10, 300, 980, 200))\n\
+                  img | sharpen(amount=150, threshold=2)\n\
+                  img | sharpen(sigma=200, mask=~bbox(0, 0, 500, 524))";
+    let outs = ["pm.png", "rs_h.png"];
+    let (want, want_files) = run_t("threads_1", script, &limits(1), &outs);
+    assert!(want.starts_with("ok\n"), "{want}");
+    assert!(want_files.iter().all(|f| !f.is_empty()), "an output is missing");
+    for t in [2, 16] {
+        let (got, got_files) = run_t(&format!("threads_{t}"), script, &limits(t), &outs);
+        assert_eq!(got, want, "report differs at {t} threads");
+        assert!(got_files == want_files, "file bytes differ at {t} threads");
+    }
 }
 
 #[test]
@@ -127,6 +132,21 @@ fn m1b_threads_budget_independent() {
         let (many, _) = run_t("budget_16", script, &lim(16), &[]);
         assert_eq!(one, many, "verdict differs at budget {budget}");
         assert_eq!(one.starts_with("ok\n"), budget == need, "{one}");
+
+        assert!(budget == need || one.contains("palette_map: this eval would hold"), "{one}");
+    }
+    // blur: the image, the resolved all() mask and the kernel's Work (with 16 threads'
+    // scratch whatever max_threads is).
+    let work = pigment_core::kernel::blur_work(1000, 524, 300).bytes();
+    let need = (4 * px + (1 << 20) + file).max(4 * px + px + work);
+    let script = "img = load(\"big.png\")\nimg | blur(300)";
+    for budget in [need - 1, need] {
+        let lim = |t| Limits { max_eval_bytes: budget, ..limits(t) };
+        let (one, _) = run_t("budget_1", script, &lim(1), &[]);
+        let (many, _) = run_t("budget_16", script, &lim(16), &[]);
+        assert_eq!(one, many, "blur verdict differs at budget {budget}");
+        assert_eq!(one.starts_with("ok\n"), budget == need, "{one}");
+        assert!(budget == need || one.contains("blur: this eval would hold"), "{one}");
     }
 }
 
@@ -227,4 +247,107 @@ fn bomb_resize_target() {
     // The work size itself is computed in u64 without overflow.
     let w = pigment_core::kernel::resize_work(32768, 32768, 32768, 1);
     assert!(w.bytes() > 8 * 32768);
+}
+
+/// 16x4 opaque: black left half, white right half.
+fn step() -> Image {
+    let mut img = Image::filled(16, 4, [0, 0, 0, 255]);
+    for y in 0..4 {
+        for x in 8..16 {
+            img.set_pixel(x, y, [255, 255, 255, 255]);
+        }
+    }
+    img
+}
+
+#[test]
+fn m1b_blur_integer_golden() {
+    let r = root("blur_golden");
+    fs::write(r.join("step.png"), encode_png(&step()).unwrap()).unwrap();
+    let script = "page = load(\"lines.png\")\n\
+                  flats = load(\"flats.png\")\n\
+                  step = load(\"step.png\")\n\
+                  page | blur(150) | save(\"lines_blur150.png\")\n\
+                  flats | blur(sigma=150) | save(\"flats_blur150.png\")\n\
+                  step | blur(30) | save(\"step_blur30.png\")";
+    let rep = run(&r, script).unwrap();
+    golden("m1b_blur.feedback", rep.to_string().as_bytes());
+    for f in ["lines_blur150", "flats_blur150", "step_blur30"] {
+        golden(&format!("m1b_{f}.png"), &fs::read(r.join(format!("{f}.png"))).unwrap());
+    }
+    // sigma 0.30 px on the step changes exactly the two columns at the edge, by one level.
+    assert_eq!(rep.lines[5], "l6 blur sigma=30 (0.30 px): 8 px changed in 7,0,2,4");
+    let out = pigment_io::decode(&fs::read(r.join("step_blur30.png")).unwrap(), &Limits::default()).unwrap();
+    assert_eq!((out.pixel(7, 2), out.pixel(8, 2)), ([1, 1, 1, 255], [254, 254, 254, 255]));
+}
+
+#[test]
+fn m1b_masked_ops_unchanged_outside() {
+    let r = root("masked");
+    let script = "page = load(\"lines.png\")\n\
+                  m = lines(page) & bbox(28, 30, 40, 40)\n\
+                  page | blur(200, bbox(20, 20, 40, 40)) | check(unchanged_outside(bbox(20, 20, 40, 40)))\n\
+                  page | blur(400, m) | check(unchanged_outside(m))\n\
+                  page | sharpen(amount=300, mask=m) | check(unchanged_outside(m))\n\
+                  page | sharpen(400, 150, 0, ~m) | check(unchanged_outside(~m))";
+    let rep = run(&r, script).unwrap();
+    let lines: Vec<&str> = rep.lines.iter().map(String::as_str).collect();
+    assert!(lines[2].starts_with("l3 blur bbox(20, 20, 40, 40) sigma=200 (2.00 px): "), "{lines:?}");
+    assert!(lines[4].starts_with("l4 blur m sigma=400 (4.00 px): "), "{lines:?}");
+    assert!(lines[6].starts_with("l5 sharpen m amount=300 sigma=100 (1.00 px): "), "{lines:?}");
+    assert!(lines[8].starts_with("l6 sharpen ~m amount=400 sigma=150 (1.50 px): "), "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.contains("check ok: unchanged_outside")).count(), 4, "{lines:?}");
+}
+
+#[test]
+fn m1b_blur_sharpen_report_lines() {
+    let r = root("report_lines");
+    let rep = run(
+        &r,
+        "page = load(\"lines.png\")\n\
+         page | sharpen()\n\
+         page | sharpen(amount=150)\n\
+         page | sharpen(sigma=2000, threshold=3)\n\
+         page | blur(2000)",
+    )
+    .unwrap();
+    let detail: Vec<&str> = rep.lines[1..].iter().map(|l| l.split(':').next().unwrap()).collect();
+    assert_eq!(
+        detail,
+        [
+            "l2 sharpen sigma=100 (1.00 px)",
+            "l3 sharpen amount=150 sigma=100 (1.00 px)",
+            "l4 sharpen sigma=2000 (20.00 px) threshold=3",
+            "l5 blur sigma=2000 (20.00 px)",
+        ]
+    );
+    // Argument ranges and mask sizes.
+    let msg = |s: &str| run(&r, &format!("page = load(\"lines.png\")\n{s}")).unwrap_err().msg;
+    assert_eq!(msg("page | blur(2001)"), "blur: sigma=2001 must be 30..=2000");
+    assert_eq!(msg("page | blur(-1)"), "blur: sigma=-1 must be 30..=2000");
+    assert_eq!(msg("page | sharpen(1001)"), "sharpen: amount=1001 must be 0..=1000");
+    assert_eq!(msg("page | sharpen(-1)"), "sharpen: amount=-1 must be 0..=1000");
+    assert_eq!(msg("page | sharpen(threshold=256)"), "sharpen: threshold=256 must be 0..=255");
+    assert_eq!(msg("page | blur()"), "blur: missing argument 'sigma'; usage: blur(img, sigma, [mask])");
+    assert_eq!(
+        msg("page | blur(150, bbox(0, 0, 97, 1))"),
+        "blur: bbox 0,0,97,1 is outside the 96x96 image (valid: x+w<=96, y+h<=96, w,h>=1)"
+    );
+    assert_eq!(msg("page | blur(150, all(crop(page, 0, 0, 2, 2)))"), "blur: mask is 2x2 but the image is 96x96");
+}
+
+#[test]
+fn m1b_fraction_teaching_errors() {
+    let r = root("teach");
+    let msg = |s: &str| run(&r, &format!("page = load(\"lines.png\")\n{s}")).unwrap_err().msg;
+    assert_eq!(
+        msg("page | blur(20)"),
+        "blur: sigma=20 is 0.20 px, too small to change an 8-bit image; sigma is in hundredths of a pixel \
+         (sigma=150 is 1.5 px)"
+    );
+    assert_eq!(
+        msg("page | sharpen(sigma=2)"),
+        "sharpen: sigma=2 is 0.02 px, too small to change an 8-bit image; sigma is in hundredths of a pixel \
+         (sigma=150 is 1.5 px)"
+    );
 }

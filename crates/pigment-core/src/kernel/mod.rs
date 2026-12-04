@@ -14,9 +14,9 @@
 
 pub mod tables;
 
-use crate::Image;
 use crate::par::{self, Band, THREAD_CAP, TILE_W};
-use tables::{K, Taps, resize_taps, taps_bound};
+use crate::{Image, Mask};
+use tables::{K, Taps, gauss_taps, resize_taps, taps_bound};
 
 /// Largest premultiplied sample.
 const PMAX: i64 = 255 * 255;
@@ -241,4 +241,83 @@ pub fn resize(img: &Image, dw: u32, dh: u32, threads: usize, work: &Work) -> Ima
     let tables = tx.as_ref().map_or(0, taps_bytes) + ty.as_ref().map_or(0, taps_bytes);
     check_work(work, out.capacity() as u64 + 2 * inter.capacity() as u64 + tables, &scratch);
     Image::from_rgba8(dw, dh, out).expect("dw x dh RGBA8")
+}
+
+/// What [`blur`] and [`sharpen`] allocate on a `w`x`h` image. Each axis table has one
+/// shared interior kernel and at most `2r` folded border positions, `r = ceil(3 sigma)`.
+pub fn blur_work(w: u32, h: u32, sigma_h: u32) -> Work {
+    let px = u64::from(w) * u64::from(h);
+    let k = 2 * (3 * u64::from(sigma_h)).div_ceil(100) + 1;
+    Work { out: 4 * px, inter: 8 * px, tables: 12 * (u64::from(w) + u64::from(h)) + 8 * k * k, scratch: scratch(w) }
+}
+
+/// The Gaussian engine: a horizontal pass into a premultiplied intermediate, then a vertical
+/// pass whose result `fin(source, blurred)` gives each masked pixel. Pixels outside the mask
+/// keep the source bytes; neighbours outside the mask are still read.
+fn gauss(
+    img: &Image,
+    sigma_h: u32,
+    mask: &Mask,
+    threads: usize,
+    work: &Work,
+    fin: impl Fn([u8; 4], [u16; 4]) -> [u8; 4] + Sync,
+) -> Image {
+    let (w, h) = (img.width(), img.height());
+    assert_eq!((w, h), (mask.width(), mask.height()), "mask size differs");
+    let (tx, ty) = (gauss_taps(w, sigma_h), gauss_taps(h, sigma_h));
+    let (wu, src, bits) = (w as usize, img.as_rgba8(), mask.bits());
+    let mut inter = vec![0u16; 4 * wu * h as usize];
+    let mut scratch = par::rows(&mut inter, w, 4, threads, |b, o| h_band(Src::Rgba8(src), wu, &tx, b, o, &to_pre));
+    let put = |x: usize, y: usize, p: [u16; 4], o: &mut [u8]| {
+        let i = y * wu + x;
+        let s = [src[4 * i], src[4 * i + 1], src[4 * i + 2], src[4 * i + 3]];
+        o.copy_from_slice(&if bits[i] { fin(s, p) } else { s });
+    };
+    let mut out = vec![0u8; 4 * wu * h as usize];
+    let pre = Src::Pre(&inter);
+    scratch.extend(par::rows(&mut out, w, 4, threads, |b, o| v_band(pre, wu, &ty, b, o, &put)));
+    check_work(work, out.capacity() as u64 + 2 * inter.capacity() as u64 + taps_bytes(&tx) + taps_bytes(&ty), &scratch);
+    Image::from_rgba8(w, h, out).expect("w x h RGBA8")
+}
+
+/// Gaussian blur, `sigma_h` in hundredths of a pixel, on premultiplied samples. Only masked
+/// pixels change, and a pixel that is fully transparent before and after keeps its bytes.
+/// The caller reserves `work` (from [`blur_work`]) first.
+pub fn blur(img: &Image, sigma_h: u32, mask: &Mask, threads: usize, work: &Work) -> Image {
+    gauss(img, sigma_h, mask, threads, work, |s, p| {
+        let o = unpremultiply(p);
+        if s[3] == 0 && o[3] == 0 { s } else { o }
+    })
+}
+
+/// Unsharp mask on the same blur as [`blur`]: each colour channel `o` moves away from its
+/// blurred value `b` by `amount`% of `o - b`, unless `|o - b| < threshold`. Alpha never
+/// changes, and pixels that are transparent (or blur to transparent) are left alone.
+/// In integers: `U = 255·b` from the premultiplied blur, `d = 255·o - U`, and
+/// `o' = clamp(o + round(amount·d / 25500))`. Uses [`blur_work`].
+pub fn sharpen(
+    img: &Image,
+    amount: u32,
+    sigma_h: u32,
+    threshold: u8,
+    mask: &Mask,
+    threads: usize,
+    work: &Work,
+) -> Image {
+    let (amount, limit) = (i64::from(amount), i64::from(threshold) * 255);
+    gauss(img, sigma_h, mask, threads, work, |s, p| {
+        let pa = u64::from(p[3]);
+        if pa == 0 || s[3] == 0 {
+            return s;
+        }
+        let mut o = s;
+        for c in 0..3 {
+            let u = (2 * u64::from(p[c].min(p[3])) * PMAX as u64 + pa) / (2 * pa);
+            let d = i64::from(s[c]) * 255 - u as i64;
+            if d.abs() >= limit {
+                o[c] = (i64::from(s[c]) + (2 * amount * d + 25500).div_euclid(51000)).clamp(0, 255) as u8;
+            }
+        }
+        o
+    })
 }

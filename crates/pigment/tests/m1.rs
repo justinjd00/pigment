@@ -267,18 +267,16 @@ fn m1_fuzz_10k_scripts_no_panic() {
     let lim = Limits { max_ops: 200, ..Limits::default() };
     // The kernels at their extremes first: each run ends in a result or an error, never a panic.
     for s in [
-        "page = load(\"lines.png\")
-page | resize(1, 32768)",
-        "page = load(\"lines.png\")
-page | resize(32768, 1)",
-        "page = load(\"lines.png\")
-page | resize(w=9223372036854775807)",
-        "page = load(\"lines.png\")
-page | crop(0, 0, 1, 1) | resize(h=32768)",
-        "page = load(\"lines.png\")
-page | crop(0, 0, 1, 1) | resize(32768, 32768)",
+        "page | resize(1, 32768)",
+        "page | resize(32768, 1)",
+        "page | resize(w=9223372036854775807)",
+        "page | crop(0, 0, 1, 1) | resize(h=32768)",
+        "page | crop(0, 0, 1, 1) | resize(32768, 32768)",
+        "page | crop(0, 0, 1, 1) | blur(2000) | sharpen(1000, 2000, 255)",
+        "page | crop(0, 0, 96, 1) | blur(2000, bbox(95, 0, 1, 1)) | sharpen(1000, 30)",
+        "page | crop(0, 0, 1, 96) | sharpen(amount=0, sigma=2000, mask=~all())",
     ] {
-        if let Err(e) = eval(s, &sb, &lim) {
+        if let Err(e) = eval(&format!("page = load(\"lines.png\")\n{s}"), &sb, &lim) {
             assert!(!e.msg.is_empty(), "empty error for {s:?}");
         }
     }
@@ -352,10 +350,30 @@ const OPS: &[&str] = &[
     "no_new_colors",
     "changed_max",
     "resize",
+    "blur",
+    "sharpen",
     "fooo",
 ];
-const PARAMS: &[&str] =
-    &["tol", "conn", "dark", "soft", "min", "max", "n", "to", "base", "mask", "x", "path", "quality", "w", "h"];
+const PARAMS: &[&str] = &[
+    "tol",
+    "conn",
+    "dark",
+    "soft",
+    "min",
+    "max",
+    "n",
+    "to",
+    "base",
+    "mask",
+    "x",
+    "path",
+    "quality",
+    "w",
+    "h",
+    "sigma",
+    "amount",
+    "threshold",
+];
 
 fn pick<'a>(rng: &mut Rng, xs: &[&'a str]) -> &'a str {
     xs[rng.below(xs.len() as u32) as usize]

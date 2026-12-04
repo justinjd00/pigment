@@ -128,6 +128,16 @@ pub fn resize_taps(src: u32, dst: u32) -> Taps {
     }
     let (s, d) = (i64::from(src), i64::from(dst));
     let m = s.max(d);
+    // Sized up front so the vectors never grow: a position has at most ceil(6m / d) taps
+    // (the open interval |N| < 6m in steps of 2d), and folding keeps at most `src` of them.
+    let taps = (6 * m as u64).div_ceil(d as u64).min(u64::from(src)) as usize;
+    let n = dst as usize;
+    t = Taps {
+        start: Vec::with_capacity(n),
+        len: Vec::with_capacity(n),
+        off: Vec::with_capacity(n),
+        w: Vec::with_capacity(n * taps),
+    };
     for o in 0..d {
         let co = (2 * o + 1) * s;
         let lo = (co - 6 * m - d).div_euclid(2 * d) + 1;
@@ -153,7 +163,7 @@ pub fn taps_bound(src: u32, dst: u32) -> u64 {
 ///
 /// One kernel `g(j) = exp(-j^2 / (2 sigma^2))` for `|j| <= r`, `r = ceil(3 sigma)`, is
 /// quantized once and then folded at the borders. Interior positions all point at one
-/// shared copy of the kernel.
+/// shared copy of the kernel, so the weights take at most `4 (2r + 1)^2` bytes.
 pub fn gauss_taps(n: u32, sigma_h: u32) -> Taps {
     let mut t = Taps::default();
     if n == 0 || sigma_h == 0 {
@@ -162,12 +172,27 @@ pub fn gauss_taps(n: u32, sigma_h: u32) -> Taps {
     let r = (3 * u64::from(sigma_h)).div_ceil(100) as i64; // ceil(3 sigma)
     let s2 = 2.0 * f64::from(sigma_h) * f64::from(sigma_h); // 2 sigma^2, in hundredths^2
     let wf: Vec<f64> = (-r..=r).map(|j| libm::exp(-((j * j * 10_000) as f64) / s2)).collect();
-    let q = quantize(&wf);
+    let mut q = quantize(&wf);
+    // Outer weights that quantize to 0 (sigma 0.34 and 0.35 px) add nothing: drop them, so
+    // the interior still shares one kernel. The kernel is symmetric, so both ends lose as many.
+    debug_assert!(q.iter().eq(q.iter().rev()), "gauss kernel is symmetric");
+    let z = q.iter().position(|&w| w != 0).unwrap_or(0);
+    q.truncate(q.len() - z);
+    q.drain(..z);
+    let r = r - z as i64;
+    // Sized up front so the vectors never grow: one shared kernel plus at most 2r border
+    // positions, each at most min(n, 2r + 1) weights.
+    let k = (2 * r + 1).min(i64::from(n)) as usize;
+    let p = n as usize;
+    t = Taps {
+        start: Vec::with_capacity(p),
+        len: Vec::with_capacity(p),
+        off: Vec::with_capacity(p),
+        w: Vec::with_capacity(k * k),
+    };
     let mut shared: Option<u32> = None;
     for o in 0..i64::from(n) {
-        // A kernel whose outer weights quantized to 0 is trimmed by push_folded, so it
-        // cannot be shared with start = o - r; every position then gets its own copy.
-        let interior = o - r >= 0 && o + r < i64::from(n) && q[0] != 0;
+        let interior = o - r >= 0 && o + r < i64::from(n);
         match shared {
             Some(off) if interior => {
                 t.start.push((o - r) as u32);
