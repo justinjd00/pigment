@@ -173,3 +173,16 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
   `all(img)`, `[x]` for optional arguments) are confirmed, and **batch is variant b**: a CLI
   (later MCP) parameter that runs the same script once per input file, with no new language
   construct.
+
+## 2026-12-04 — M1b owner decisions
+
+- **Fractional values are written ×100** (owner, via a structured question): `gamma=80` is
+  0.80, `sigma=150` is 1.5 px, `opacity=50` is 0.50, `amount=150` is 1.5×. No decimal
+  literals; `0.8` gives an error that teaches the rule.
+- **Batch scripts reach their paths through two ops, `input()` and `output()`** (owner):
+  `pigment eval s.pig --each "pages/*.png" --out "out/{stem}.png"`. `input` and `output`
+  become reserved names. `{stem}` is expanded by the CLI only, never by the language. Each
+  file is its own transaction.
+- The full M1b design (codecs, kernels, batch, threading; 42 reversible decisions) was made by
+  a design workflow with an adversarial critique per area; the reversible decisions are
+  recorded below as each part lands.
