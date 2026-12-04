@@ -1,0 +1,4 @@
+ok
+ l2 load lines.png 96x96
+ l3 crop 96x96 -> 24,24,48,48
+ wrote out/face.png 48x48

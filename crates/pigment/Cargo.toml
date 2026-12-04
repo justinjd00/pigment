@@ -1,0 +1,12 @@
+[package]
+name = "pigment"
+description = "Headless, checkable image editing for AI agents: pipe language, CLI and MCP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pigment-core.workspace = true
+pigment-io.workspace = true

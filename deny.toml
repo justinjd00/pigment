@@ -1,0 +1,19 @@
+# cargo-deny: licence allowlist, banned crates, trusted sources.
+[licenses]
+allow = ["MIT", "Apache-2.0", "Zlib", "0BSD", "CC0-1.0", "MIT-0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+# No async runtimes or HTTP stacks: Pigment never touches the network.
+deny = [
+  { crate = "tokio" },
+  { crate = "hyper" },
+  { crate = "reqwest" },
+  { crate = "ureq" },
+  { crate = "curl" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

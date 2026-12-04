@@ -1,0 +1,15 @@
+# Determinism: per-pixel math is integer-only. Floats may only build tables, via libm.
+disallowed-methods = [
+  { path = "f32::mul_add", reason = "FMA changes results across CPUs" },
+  { path = "f64::mul_add", reason = "FMA changes results across CPUs" },
+  { path = "f32::sin", reason = "platform libm; use libm crate in table builders" },
+  { path = "f64::sin", reason = "platform libm; use libm crate in table builders" },
+  { path = "f32::cos", reason = "platform libm" },
+  { path = "f64::cos", reason = "platform libm" },
+  { path = "f32::exp", reason = "platform libm" },
+  { path = "f64::exp", reason = "platform libm" },
+  { path = "f32::ln", reason = "platform libm" },
+  { path = "f64::ln", reason = "platform libm" },
+  { path = "f32::powf", reason = "platform libm" },
+  { path = "f64::powf", reason = "platform libm" },
+]

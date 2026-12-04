@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/pigment-core", "crates/pigment-io", "crates/pigment"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/justinjd00/pigment"
+rust-version = "1.100"
+
+[workspace.dependencies]
+pigment-core = { path = "crates/pigment-core" }
+pigment-io = { path = "crates/pigment-io" }
+png = "=0.18.1"
+dunce = "=1.0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

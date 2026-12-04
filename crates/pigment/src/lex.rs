@@ -1,0 +1,187 @@
+//! Tokenizer for the Pigment pipe language.
+
+use crate::{Error, Span};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Int(i64),
+    Str(String),
+    Color([u8; 4]),
+    LParen,
+    RParen,
+    Comma,
+    Eq,
+    Pipe,
+    Newline,
+    Eof,
+}
+
+impl Tok {
+    pub fn describe(&self) -> String {
+        match self {
+            Tok::Ident(s) => format!("name '{s}'"),
+            Tok::Int(n) => format!("number {n}"),
+            Tok::Str(s) => format!("string \"{s}\""),
+            Tok::Color(_) => "colour".into(),
+            Tok::LParen => "'('".into(),
+            Tok::RParen => "')'".into(),
+            Tok::Comma => "','".into(),
+            Tok::Eq => "'='".into(),
+            Tok::Pipe => "'|'".into(),
+            Tok::Newline => "end of line".into(),
+            Tok::Eof => "end of script".into(),
+        }
+    }
+}
+
+/// Splits `src` into tokens. Comments run from `# ` (hash + space) or a lone `#` to end of line;
+/// `#` directly followed by hex digits is a colour literal.
+pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = Vec::new();
+    let (mut i, mut line, mut col) = (0usize, 1u32, 1u32);
+    while i < chars.len() {
+        let c = chars[i];
+        let span = Span { line, col };
+        let start = i;
+        match c {
+            '\n' => {
+                out.push((Tok::Newline, span));
+                i += 1;
+                line += 1;
+                col = 1;
+                continue;
+            }
+            ' ' | '\t' | '\r' => i += 1,
+            '#' => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                if j == i + 1 {
+                    // Comment.
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                } else {
+                    let lit: String = chars[i + 1..j].iter().collect();
+                    let rgba = parse_hex_color(&lit).ok_or_else(|| {
+                        Error::script(
+                            span,
+                            format!(
+                                "bad colour '#{lit}'. use #rgb #rgba #rrggbb or #rrggbbaa; comments start with '# '"
+                            ),
+                        )
+                    })?;
+                    out.push((Tok::Color(rgba), span));
+                    i = j;
+                }
+            }
+            '(' | ')' | ',' | '=' | '|' => {
+                out.push((
+                    match c {
+                        '(' => Tok::LParen,
+                        ')' => Tok::RParen,
+                        ',' => Tok::Comma,
+                        '=' => Tok::Eq,
+                        _ => Tok::Pipe,
+                    },
+                    span,
+                ));
+                i += 1;
+            }
+            '"' => {
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match chars.get(i) {
+                        None | Some('\n') => return Err(Error::script(span, "unterminated string".into())),
+                        Some('"') => break,
+                        Some('\\') => {
+                            match chars.get(i + 1) {
+                                Some('"') => s.push('"'),
+                                Some('\\') => s.push('\\'),
+                                _ => return Err(Error::script(span, "bad escape; only \\\" and \\\\".into())),
+                            }
+                            i += 2;
+                        }
+                        Some(&ch) => {
+                            s.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+                out.push((Tok::Str(s), span));
+            }
+            '-' | '0'..='9' => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let text: String = chars[i..j].iter().collect();
+                let n = text.parse::<i64>().map_err(|_| Error::script(span, format!("bad number '{text}'")))?;
+                out.push((Tok::Int(n), span));
+                i = j;
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                out.push((Tok::Ident(chars[i..j].iter().collect()), span));
+                i = j;
+            }
+            _ => return Err(Error::script(span, format!("unexpected character '{c}'"))),
+        }
+        col += (i - start) as u32;
+    }
+    out.push((Tok::Eof, Span { line, col }));
+    Ok(out)
+}
+
+fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
+    if !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let nib = |i: usize| u8::from_str_radix(&s[i..i + 1], 16).ok().map(|v| v * 17);
+    let byte = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+    match s.len() {
+        3 => Some([nib(0)?, nib(1)?, nib(2)?, 255]),
+        4 => Some([nib(0)?, nib(1)?, nib(2)?, nib(3)?]),
+        6 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
+        8 => Some([byte(0)?, byte(2)?, byte(4)?, byte(6)?]),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_and_comments() {
+        let t: Vec<Tok> = lex("a = #7a3b2e # note\n#f0a8").unwrap().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            t,
+            vec![
+                Tok::Ident("a".into()),
+                Tok::Eq,
+                Tok::Color([0x7a, 0x3b, 0x2e, 255]),
+                Tok::Newline,
+                Tok::Color([0xff, 0x00, 0xaa, 0x88]),
+                Tok::Eof
+            ]
+        );
+        assert!(lex("#add").is_ok()); // a valid 3-digit colour, not a comment
+        assert!(lex("#xyz").is_err());
+    }
+
+    #[test]
+    fn spans_are_line_and_column() {
+        let t = lex("a\n  crop(").unwrap();
+        assert_eq!(t[2].1, Span { line: 2, col: 3 });
+        assert_eq!(t[3].1, Span { line: 2, col: 7 });
+    }
+}
