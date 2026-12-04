@@ -63,10 +63,14 @@ fn main() -> ExitCode {
 
 fn cmd_eval(args: &[String]) -> ExitCode {
     let mut roots = Vec::new();
-    let mut sources: Vec<(&str, &str)> = Vec::new(); // (kind, value)
+    // (kind, value); kind "after_each" is a plain file argument right after the --each pattern
+    // (or after another such argument): where an unquoted pattern's matches land.
+    let mut sources: Vec<(&str, &str)> = Vec::new();
     let (mut each, mut out, mut threads) = (None, None, None);
+    let mut after_each = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        let was_after_each = std::mem::replace(&mut after_each, false);
         match a.as_str() {
             "--root" => match it.next() {
                 Some(r) => roots.push(r.clone()),
@@ -78,7 +82,10 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             },
             "--each" => match it.next() {
                 _ if each.is_some() => return usage_error("--each given twice"),
-                Some(p) => each = Some(p.as_str()),
+                Some(p) => {
+                    each = Some(p.as_str());
+                    after_each = true;
+                }
                 None => return usage_error("--each needs a pattern, e.g. --each \"pages/*.png\""),
             },
             "--out" => match it.next() {
@@ -95,14 +102,19 @@ fn cmd_eval(args: &[String]) -> ExitCode {
                 None => return usage_error(&format!("--threads needs a number 1..{THREAD_CAP}")),
             },
             s if s.starts_with("--") => return usage_error(&format!("unknown option '{s}'")),
+            "-" => sources.push(("file", "-")),
+            s if was_after_each => {
+                sources.push(("after_each", s));
+                after_each = true;
+            }
             s => sources.push(("file", s)),
         }
     }
     if sources.len() > 1 {
         // `--each pages/*.png` without quotes: the shell passes every match as an argument, so
-        // the pattern has no wildcard left and the extras are plain file arguments.
+        // the pattern has no wildcard left and the other matches follow it.
         let expanded = each.is_some_and(|p| !p.contains(['*', '?']));
-        let extra = sources[1..].iter().chain(&sources[..1]).find(|&&(kind, v)| kind == "file" && v != "-");
+        let extra = sources[1..].iter().chain(&sources[..1]).find(|&&(kind, _)| kind == "after_each");
         if let (true, Some((_, v))) = (expanded, extra) {
             return usage_error(&format!(
                 "extra argument '{v}'; quote the --each pattern so the shell does not expand it"

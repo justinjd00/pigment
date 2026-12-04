@@ -320,6 +320,11 @@ fn m1b_review_second_script_not_blamed_on_shell() {
     usage(&cli(&r, &["eval", "-e", "load(input())", "--each", "pages/*.png", "-e", "x=1"]), one);
     usage(&cli(&r, &["eval", "s.pig", "--each", "pages/*.png", "-"]), one);
     usage(&cli(&r, &["eval", "s.pig", "c.pig", "--each", "pages/*.png"]), one);
+    // The same with a pattern that has no wildcard.
+    usage(&cli(&r, &["eval", "s.pig", "--each", "pages/a.png", "-"]), one);
+    usage(&cli(&r, &["eval", "s.pig", "--each", "pages/a.png", "-e", "x=1"]), one);
+    usage(&cli(&r, &["eval", "s.pig", "c.pig", "--each", "pages/a.png"]), one);
+    usage(&cli(&r, &["eval", "s.pig", "--each", "pages/a.png", "--threads", "2", "c.pig"]), one);
     // A pattern the shell expanded still gets the hint.
     usage(
         &cli(&r, &["eval", "-e", "load(input())", "--each", "pages/a.png", "pages/b.png"]),
