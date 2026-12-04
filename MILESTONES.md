@@ -50,7 +50,7 @@ Windows and Linux.
 | Same bytes on Windows and Linux | `m1_recolor_script_matches_golden` (golden PNG and report, both CI runners) |
 | Exit code 3 for a failed check | `m1_every_failed_check_is_listed_and_exit_code_is_3` |
 
-An adversarial review of the first M1 commit confirmed 43 findings (many duplicates); the
+An adversarial review of the first M1 commit confirmed 44 findings (many duplicates); the
 serious ones were exponential time, stack overflow and memory outside the budget from shapes
 built as closures, and values the budget did not see. All but two low ones are fixed, with
 regression tests in `crates/pigment/tests/m1_hardening.rs`; see `docs/decisions.md`.

@@ -158,7 +158,7 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
 - **An unknown op with a close match** says only "did you mean X?"; without one it lists all
   ops.
 - **M1 review:** an adversarial review of the first M1 commit (5 reviewers, every finding
-  re-run by a verifier) confirmed 43 findings, many duplicates: the shape closures (time,
+  re-run by a verifier) confirmed 44 findings, many duplicates: the shape closures (time,
   stack, memory), values outside the budget, scratch under-reserved, report labels losing
   parentheses, the pipe baseline leaking into nested `check()` calls, error positions, and
   long or misleading messages. All are fixed with regression tests in

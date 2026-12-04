@@ -76,7 +76,7 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
 - `a | f(b, c)` calls `f(a, b, c)`. Arguments are positional or named (`crop(img, x=0, ...)`);
   no positional argument may follow a named one.
 - Values: integers (`-5`), `"strings"`, `#rgb[a]` / `#rrggbb[aa]` colours, images, masks,
-  palettes, checks. In strings `\"` and `\` are escapes; any other `\` is kept, so
+  palettes, checks. In strings `\"` and `\\` are escapes; any other `\` is kept, so
   `"C:\pages\p07.png"` works as written.
 - Mask algebra: `a & b` (both), `a + b` (either), `a - b` (difference), `~a` (invert).
   Precedence, tightest first: `~`, `&`, `+ -`, `|`. So `lines(p) & bbox(...) | grow(1)` grows
