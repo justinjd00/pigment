@@ -45,6 +45,8 @@ Newest last.
   succeeded. A failed eval creates no files and no directories.
 - **Writes are atomic per file:** temp file `<name>.pigment-tmp` in the target directory,
   then rename. Write targets must not be symlinks, junctions or directories.
+  *M1b review:* the temp file is always created new; if the name is taken, `<name>.<n>.pigment-tmp`
+  is used. A file that already has a temp name is never deleted, so a crash's leftovers stay.
 - **Reserved Windows device names (CON, NUL, COM1, …) are refused on every OS** so a script
   behaves the same everywhere.
 - **PNG decode:** 16-bit samples keep their high byte; palettes and low bit depths expand to
@@ -257,7 +259,16 @@ Threading and batch:
   the files that succeeded. A batch script may save only to `output()`. The script is parsed
   once; a syntax error prints once.
 - **Glob:** `*` and `?` in the file name only, case-insensitive per character, a leading `.`
-  must be literal, byte order, file names with `\` refused, at most 10,000 matches.
+  must be literal, byte order, file names with `\` or a control character refused, at most
+  10,000 matches.
+- **Write targets are compared case folded per character** (no final-sigma rule: `aΣ1` and
+  `aσ1` are one name, as on NTFS); an existing target is keyed by its canonical long name. On
+  Windows a write to an existing file's 8.3 short name (`aaaaaa~1.png` for `aaaaaaaaaa.png`)
+  is refused when planning, at `save` and again before the rename (M1b review).
+- **`< > " | ? *` and control characters are refused in every path on every OS,** like `:`.
+  A staged write that is dropped removes the directories it created (M1b review).
+- **Batch file lines and the summary put a name with a space in double quotes.** Names never
+  contain `"` or control characters, so this is unambiguous.
 - **Report formats:** each batch file starts with `file <input> -> <output>`; the last line
   is `batch N ok, M failed[: names]`. Stem cuts at the last dot unless it is the first
   character.

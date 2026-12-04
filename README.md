@@ -103,7 +103,10 @@ batch 1 ok, 1 failed: pages/b.png
   expanded by the CLI, never by the language.
 - Everything is checked before the first file runs (exit 2): the pattern, every match against
   the sandbox, the `--out` paths and formats, two files with the same output (names compared
-  ignoring case), and an output that would overwrite an input of the batch.
+  ignoring case), and an output that would overwrite an input of the batch. One case shows
+  only at run time: on Windows an output can spell the 8.3 short name (`aaaaaa~1.png`) of an
+  earlier output; that file fails and nothing is overwritten.
+- File lines and the summary put a name with a space in double quotes: `"pages/a b.png"`.
 - Each file is its own transaction and starts from a fresh session; masks named in one file
   are unknown in the next. In a batch, `save` may write only `output()`.
 - A failed file does not stop the others. Files that succeeded are written. Exit code: 0 if
@@ -176,8 +179,9 @@ pixel that is not fully opaque cannot be saved as JPEG (save it as `.png` or `.w
 - **Sandboxed files.** Every path, including the script file, must resolve inside an
   allowed root (`--root`, default: current directory). Paths are canonicalized (symlinks and
   junctions resolved) and compared component-wise. `..`, UNC/device/verbatim paths
-  (`\\host\share`, `\\?\`), NTFS alternate streams, names ending in `.` or space, and device
-  names (`CON`, `NUL`, `COM¹`, …) are refused before the filesystem is touched, so no script
+  (`\\host\share`, `\\?\`), NTFS alternate streams, names ending in `.` or space, names with
+  `< > " | ? *` or control characters, and device names (`CON`, `NUL`, `COM¹`, …) are refused
+  on every OS before the filesystem is touched, so no script
   path can reach the network. `\` and `/` are both separators on every OS. Writes never go
   through a symlink.
   *Known limit:* check-then-open leaves a small race (TOCTOU) against a process that swaps

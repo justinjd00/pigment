@@ -8,7 +8,7 @@ use pigment_core::{Image, Limits, Mask, Rect};
 use pigment_io::Sandbox;
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -338,15 +338,18 @@ pub(crate) fn is_op(name: &str) -> bool {
     OPS.iter().any(|o| o.name == name)
 }
 
-/// Phase 1 stages every output as a temp file; phase 2 renames them into place.
+/// Phase 1 stages every output as a temp file; phase 2 renames them into place. Staged files
+/// left over by a failure are dropped newest first, so each removes the directories it made.
 fn commit(mut ctx: Ctx) -> Result<Report, Error> {
-    let mut staged = Vec::new();
+    // Newest at the front: a VecDeque drops front to back.
+    let mut staged = std::collections::VecDeque::new();
     for p in &ctx.pending {
         let s = ctx.sandbox.stage_write(&p.path, &p.bytes.v).map_err(|e| Error::new(ErrorKind::Io, Some(p.span), e))?;
-        staged.push(s);
+        staged.push_front(s);
     }
     let mut written = Vec::new();
-    for (s, p) in staged.into_iter().zip(&ctx.pending) {
+    for p in &ctx.pending {
+        let s = staged.pop_back().expect("one staged write per pending save");
         if let Err(e) = s.commit() {
             let mut err = Error::new(ErrorKind::Io, Some(p.span), e);
             err.written = written;
@@ -613,10 +616,15 @@ impl Ctx<'_> {
     }
 }
 
-/// The comparison key of a would-be write target: canonical location, lower-cased.
+/// The comparison key of a would-be write target: canonical location (an existing file by its
+/// long name), case folded per character.
 pub(crate) fn target_key(sandbox: &Sandbox, path: &str) -> Result<PathBuf, String> {
-    let t = sandbox.check_write(path)?;
-    Ok(PathBuf::from(t.to_string_lossy().to_lowercase()))
+    Ok(fold_key(&sandbox.check_write(path)?))
+}
+
+/// `p` case folded per character, as NTFS compares names.
+pub(crate) fn fold_key(p: &Path) -> PathBuf {
+    PathBuf::from(pigment_io::fold_case(&p.to_string_lossy()))
 }
 
 pub(crate) fn mask_bytes(m: &Mask) -> u64 {

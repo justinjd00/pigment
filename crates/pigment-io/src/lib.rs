@@ -12,7 +12,7 @@ mod sandbox;
 
 pub use codec::encode_png;
 pub use header::{Format, Header, peek_header};
-pub use sandbox::{Sandbox, StagedWrite, io_msg, normalize_path};
+pub use sandbox::{Sandbox, StagedWrite, fold_case, io_msg, normalize_path};
 
 /// Raw codec entry points, exposed only for the determinism tests (`det_*`). Not a stable
 /// API: `load` and `save` reach these codecs through [`decode_with_header`] and

@@ -1,11 +1,12 @@
 //! Batch runs: one script, run once per file that a pattern matches (`--each`). Every file is
 //! its own transaction, starting from the same session; nothing carries over between files.
 
-use crate::eval::{BatchFile, Session, on_eval_thread, parse_script, run_stmts, target_key};
+use crate::eval::{BatchFile, Session, fold_key, on_eval_thread, parse_script, run_stmts, target_key};
 use crate::parse::Stmt;
 use crate::{Error, ErrorKind, Report, clip};
 use pigment_core::Limits;
 use pigment_io::{Sandbox, normalize_path};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -16,6 +17,9 @@ const MAX_NAMES: usize = 20;
 /// pattern, every match, the `--out` template and every output path. Any failure stops the
 /// whole batch (exit 2).
 pub fn plan_batch(sb: &Sandbox, pattern: &str, out: Option<&str>, l: &Limits) -> Result<Vec<BatchFile>, String> {
+    if pattern.is_empty() {
+        return Err("--each needs a pattern, e.g. --each \"pages/*.png\"".into());
+    }
     let pattern = normalize_path(pattern);
     let inputs = sb.glob(&pattern, l.max_batch_files)?;
     if inputs.is_empty() {
@@ -23,17 +27,14 @@ pub fn plan_batch(sb: &Sandbox, pattern: &str, out: Option<&str>, l: &Limits) ->
     }
     let mut in_keys = BTreeMap::new();
     for i in &inputs {
-        in_keys.insert(lower(sb.resolve_read(i)?), i.clone());
+        in_keys.insert(fold_key(&sb.resolve_read(i)?), i.clone());
     }
     let Some(out) = out else {
         return Ok(inputs.into_iter().map(|input| BatchFile { input, output: None }).collect());
     };
     let out = normalize_path(out);
     let (dir, name) = out.split_at(out.rfind('/').map_or(0, |i| i + 1));
-    let rest = out.replace("{stem}", "");
-    if let Some(i) = rest.find(['{', '}']) {
-        let tail = &rest[i..];
-        let chunk = &tail[..tail.find('}').map_or(tail.len(), |j| j + 1)];
+    if let Some(chunk) = bad_placeholder(&out) {
         return Err(format!("--out \"{out}\": unknown placeholder {}; only {{stem}} is supported", clip(chunk, 40)));
     }
     if dir.contains("{stem}") {
@@ -48,15 +49,23 @@ pub fn plan_batch(sb: &Sandbox, pattern: &str, out: Option<&str>, l: &Limits) ->
                  e.g. --out \"out/{{stem}}.png\""
             ));
         }
+        if file_name.rsplit_once('.').is_none_or(|(_, ext)| ext.is_empty()) {
+            return Err(format!(
+                "--out \"{out}\": for {input} the file name would be \"{}\", which has no extension; \
+                 add one, e.g. --out \"out/{{stem}}.png\"",
+                clip(&file_name, 60)
+            ));
+        }
         files.push(BatchFile { input, output: Some(format!("{dir}{file_name}")) });
     }
     let output = |f: &BatchFile| f.output.clone().unwrap_or_default();
+    let template = |e: String| format!("--out \"{out}\": {e}");
     for f in &files {
-        pigment_io::output_format(&output(f), None)?;
+        pigment_io::output_format(&output(f), None).map_err(template)?;
     }
     let mut keys = Vec::with_capacity(files.len());
     for f in &files {
-        keys.push(target_key(sb, &output(f))?);
+        keys.push(target_key(sb, &output(f)).map_err(template)?);
     }
     let mut seen: BTreeMap<&PathBuf, usize> = BTreeMap::new();
     for (k, key) in keys.iter().enumerate() {
@@ -90,6 +99,32 @@ pub fn plan_batch(sb: &Sandbox, pattern: &str, out: Option<&str>, l: &Limits) ->
     Ok(files)
 }
 
+/// The first brace in `out` that is not part of an exact `{stem}`, through the `}` that closes
+/// it (nested braces counted), or to the end: `{st{stem}em}`, `{name}`, a stray `}`.
+fn bad_placeholder(out: &str) -> Option<&str> {
+    let mut i = 0;
+    while let Some(j) = out[i..].find(['{', '}']) {
+        let at = i + j;
+        if out[at..].starts_with("{stem}") {
+            i = at + "{stem}".len();
+            continue;
+        }
+        let mut depth = 0usize;
+        for (k, c) in out[at..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => continue,
+            }
+            if depth == 0 {
+                return Some(&out[at..at + k + 1]);
+            }
+        }
+        return Some(&out[at..]);
+    }
+    None
+}
+
 /// The file name without its last extension: `a.b.png` -> `a.b`. A name whose only dot is
 /// the leading one (`.png`, `.hidden`) is all stem.
 fn stem(name: &str) -> &str {
@@ -99,8 +134,21 @@ fn stem(name: &str) -> &str {
     }
 }
 
-fn lower(p: PathBuf) -> PathBuf {
-    PathBuf::from(p.to_string_lossy().to_lowercase())
+/// A file name as batch headers and the summary show it: in double quotes if it has a space,
+/// so names separated by spaces stay apart. (Names never contain `"` or control characters:
+/// the sandbox and glob refuse them.)
+pub(crate) fn shown(name: &str) -> Cow<'_, str> {
+    if name.contains(char::is_whitespace) { Cow::Owned(format!("\"{name}\"")) } else { Cow::Borrowed(name) }
+}
+
+impl BatchFile {
+    /// `file <input> -> <output>`, the line that starts this file's part of a batch report.
+    pub fn header(&self) -> String {
+        match &self.output {
+            Some(o) => format!("file {} -> {}", shown(&self.input), shown(o)),
+            None => format!("file {}", shown(&self.input)),
+        }
+    }
 }
 
 /// How a batch went: files that succeeded, and each failed file with its kind of error.
@@ -126,7 +174,7 @@ impl BatchSummary {
     pub fn line(&self) -> String {
         let mut s = format!("batch {} ok, {} failed", self.ok, self.failed.len());
         if !self.failed.is_empty() {
-            let names: Vec<&str> = self.failed.iter().take(MAX_NAMES).map(|(n, _)| n.as_str()).collect();
+            let names: Vec<Cow<str>> = self.failed.iter().take(MAX_NAMES).map(|(n, _)| shown(n)).collect();
             s += &format!(": {}", names.join(" "));
         }
         if self.failed.len() > MAX_NAMES {

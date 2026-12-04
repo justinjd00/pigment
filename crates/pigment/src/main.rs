@@ -99,11 +99,13 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         }
     }
     if sources.len() > 1 {
-        if each.is_some() {
-            // `--each pages/*.png` without quotes: the shell passes every match as an argument.
+        // `--each pages/*.png` without quotes: the shell passes every match as an argument, so
+        // the pattern has no wildcard left and the extras are plain file arguments.
+        let expanded = each.is_some_and(|p| !p.contains(['*', '?']));
+        let extra = sources[1..].iter().chain(&sources[..1]).find(|&&(kind, v)| kind == "file" && v != "-");
+        if let (true, Some((_, v))) = (expanded, extra) {
             return usage_error(&format!(
-                "extra argument '{}'; quote the --each pattern so the shell does not expand it",
-                sources[1].1
+                "extra argument '{v}'; quote the --each pattern so the shell does not expand it"
             ));
         }
         return usage_error("give exactly one script");
@@ -185,10 +187,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
 
 /// One file of a batch: `file <input> -> <output>`, then its report or error.
 fn file_text(f: &BatchFile, res: &Result<Report, Error>) -> String {
-    let head = match &f.output {
-        Some(o) => format!("file {} -> {o}\n", f.input),
-        None => format!("file {}\n", f.input),
-    };
+    let head = format!("{}\n", f.header());
     match res {
         Ok(r) => format!("{head}{r}"),
         Err(e) => format!("{head}{e}\n{}\n", e.disk_state()),

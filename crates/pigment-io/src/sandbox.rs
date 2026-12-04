@@ -19,22 +19,30 @@ pub struct Sandbox {
 }
 
 /// A file written to a temp name next to its target, waiting for [`StagedWrite::commit`].
-/// Dropping it without committing deletes the temp file.
+/// Dropping it without committing deletes the temp file and the directories it created
+/// (those still empty). Drop several in reverse order of staging.
 #[derive(Debug)]
 pub struct StagedWrite {
     tmp: Option<PathBuf>,
     target: PathBuf,
     path: String,
+    /// Directories this write created, outermost first.
+    created: Vec<PathBuf>,
 }
 
 impl StagedWrite {
     /// Renames the temp file onto the target.
     pub fn commit(mut self) -> Result<(), String> {
         let tmp = self.tmp.take().expect("staged write has a temp file");
-        fs::rename(&tmp, &self.target).map_err(|e| {
+        // An earlier rename can have given another file the short name this target spells.
+        let res = existing_long_name(&self.path, &self.target)
+            .and_then(|_| fs::rename(&tmp, &self.target).map_err(|e| format!("{}: {}", self.path, io_msg(&e))));
+        if res.is_err() {
             let _ = fs::remove_file(&tmp);
-            format!("{}: {}", self.path, io_msg(&e))
-        })
+        } else {
+            self.created.clear();
+        }
+        res
     }
 }
 
@@ -43,7 +51,52 @@ impl Drop for StagedWrite {
         if let Some(tmp) = self.tmp.take() {
             let _ = fs::remove_file(tmp);
         }
+        remove_empty_dirs(&self.created);
     }
+}
+
+/// Removes `dirs` (outermost first) from the innermost out, as long as they are empty.
+fn remove_empty_dirs(dirs: &[PathBuf]) {
+    for d in dirs.iter().rev() {
+        if fs::remove_dir(d).is_err() {
+            break;
+        }
+    }
+}
+
+/// Folds case one character at a time, with no context (no final-sigma rule), so file names
+/// that NTFS treats as one name get one key.
+pub fn fold_case(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// `s` with each control character written as `\u{..}`, so a name can never break a report
+/// line.
+fn escape_controls(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect()
+}
+
+/// Characters Windows forbids in a file name (`:` has its own message); refused on every OS so
+/// scripts behave the same everywhere.
+const FORBIDDEN: [char; 6] = ['<', '>', '"', '|', '?', '*'];
+
+/// The canonical path of `target` if it exists. On Windows, refuses a `target` whose name is a
+/// short (8.3) alias of a file with another long name: writing it would replace that file.
+fn existing_long_name(path: &str, target: &Path) -> Result<Option<PathBuf>, String> {
+    if fs::symlink_metadata(target).is_err() {
+        return Ok(None);
+    }
+    let c = dunce::canonicalize(target).map_err(|e| format!("{path}: {}", io_msg(&e)))?;
+    if cfg!(windows) {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let long = name(&c);
+        if fold_case(&name(target)) != fold_case(&long) {
+            let norm = normalize_path(path);
+            let dir = &norm[..norm.rfind('/').map_or(0, |i| i + 1)];
+            return Err(format!("{path}: is a short (8.3) name of the existing file {dir}{long}; use another name"));
+        }
+    }
+    Ok(Some(c))
 }
 
 /// Normalizes a script path: `\` becomes `/`. Used for display and for comparing paths.
@@ -105,18 +158,38 @@ impl Sandbox {
     }
 
     /// Checks that `path` may be written, without changing the filesystem. Returns where the
-    /// file would land.
+    /// file would land: the canonical path (long name, real case) of an existing file.
     pub fn check_write(&self, path: &str) -> Result<PathBuf, String> {
-        self.write_target(path, false)
+        let (target, _) = self.write_target(path)?;
+        Ok(existing_long_name(path, &target)?.unwrap_or(target))
     }
 
     /// Resolves a file for writing, creating missing parent directories inside the root.
     /// The file itself must not be a symlink or a directory.
     pub fn resolve_write(&self, path: &str) -> Result<PathBuf, String> {
-        self.write_target(path, true)
+        Ok(self.prepare_write(path)?.0)
     }
 
-    fn write_target(&self, path: &str, create_dirs: bool) -> Result<PathBuf, String> {
+    /// [`Self::resolve_write`], also returning the directories it created, outermost first.
+    fn prepare_write(&self, path: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
+        let (target, missing) = self.write_target(path)?;
+        existing_long_name(path, &target)?;
+        let mut created = Vec::new();
+        for d in missing {
+            if let Err(e) = fs::create_dir(&d) {
+                if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() {
+                    continue;
+                }
+                remove_empty_dirs(&created);
+                return Err(format!("{path}: {}", io_msg(&e)));
+            }
+            created.push(d);
+        }
+        Ok((target, created))
+    }
+
+    /// The target file and its missing parent directories (outermost first). Touches nothing.
+    fn write_target(&self, path: &str) -> Result<(PathBuf, Vec<PathBuf>), String> {
         let full = self.join(path)?;
         let name = full.file_name().ok_or_else(|| format!("{path}: not a file name"))?.to_owned();
         let parent = full.parent().ok_or_else(|| format!("{path}: no parent directory"))?;
@@ -132,11 +205,10 @@ impl Sandbox {
         if !dir.is_dir() {
             return Err(format!("{path}: a parent is a file, not a directory"));
         }
+        let mut new_dirs = Vec::with_capacity(missing.len());
         for m in missing.iter().rev() {
             dir.push(m);
-        }
-        if create_dirs {
-            fs::create_dir_all(&dir).map_err(|e| format!("{path}: {}", io_msg(&e)))?;
+            new_dirs.push(dir.clone());
         }
         let target = dir.join(name);
         if let Ok(meta) = fs::symlink_metadata(&target) {
@@ -147,7 +219,7 @@ impl Sandbox {
                 return Err(format!("{path}: is a directory"));
             }
         }
-        Ok(target)
+        Ok((target, new_dirs))
     }
 
     /// Reads a file of at most `max_bytes` bytes; `limit` names that limit in the error.
@@ -172,20 +244,33 @@ impl Sandbox {
 
     /// Writes `bytes` to a temp file next to `path` (creating parent directories inside the
     /// root). Nothing appears at `path` until [`StagedWrite::commit`].
+    ///
+    /// The temp file is `<name>.pigment-tmp`, or `<name>.<n>.pigment-tmp` if that exists: it
+    /// is always a new file, so whatever already has that name (a user's file, a leftover of
+    /// a crash) is never touched.
     pub fn stage_write(&self, path: &str, bytes: &[u8]) -> Result<StagedWrite, String> {
-        let target = self.resolve_write(path)?;
-        let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
-        tmp_name.push(".pigment-tmp");
-        let tmp = target.with_file_name(tmp_name);
-        let _ = fs::remove_file(&tmp); // stale leftover from a crash
-        let staged = StagedWrite { tmp: Some(tmp.clone()), target, path: path.to_string() };
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()))
-            .map_err(|e| format!("{path}: {}", io_msg(&e)))?;
-        Ok(staged)
+        const TRIES: u32 = 100;
+        let (target, created) = self.prepare_write(path)?;
+        let mut staged = StagedWrite { tmp: None, target, path: path.to_string(), created };
+        let err = |e: &io::Error| format!("{path}: {}", io_msg(e));
+        for n in 0..TRIES {
+            let mut tmp_name = staged.target.file_name().unwrap_or_default().to_owned();
+            if n > 0 {
+                tmp_name.push(format!(".{n}"));
+            }
+            tmp_name.push(".pigment-tmp");
+            let tmp = staged.target.with_file_name(tmp_name);
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(mut f) => {
+                    staged.tmp = Some(tmp);
+                    f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| err(&e))?;
+                    return Ok(staged);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(err(&e)),
+            }
+        }
+        Err(format!("{path}: {TRIES} temp files named like it (*.pigment-tmp) are in the way; delete them"))
     }
 
     /// Writes `bytes` to `path` atomically: a temp file in the same directory, then rename.
@@ -201,6 +286,9 @@ impl Sandbox {
     /// sandbox like any path; directories in it, and names that are not UTF-8, never match.
     /// Results keep the pattern's spelling of the directory (`pages/` + name).
     pub fn glob(&self, pattern: &str, max: usize) -> Result<Vec<String>, String> {
+        if pattern.is_empty() {
+            return Err("empty pattern; give a file pattern, e.g. \"pages/*.png\"".into());
+        }
         let pattern = normalize_path(pattern);
         let (dir, name) = pattern.split_at(pattern.rfind('/').map_or(0, |i| i + 1));
         if pattern.contains("**") {
@@ -244,10 +332,10 @@ impl Sandbox {
             out.push(format!("{dir}{n}"));
         }
         out.sort();
-        if let Some(p) = out.iter().find(|p| p.contains('\\')) {
-            return Err(format!("{p}: a file name containing '\\' is not supported; rename the file"));
+        match out.iter().find_map(|p| unlistable(p)) {
+            Some(e) => Err(e),
+            None => Ok(out),
         }
-        Ok(out)
     }
 
     /// Validates a script path and joins it onto the base root. Touches no filesystem.
@@ -273,6 +361,16 @@ impl Sandbox {
                     if is_reserved_name(&n) {
                         return Err(format!("{path}: '{n}' is a reserved device name"));
                     }
+                    if let Some(c) = n.chars().find(|c| FORBIDDEN.contains(c)) {
+                        return Err(format!("{path}: '{c}' is not allowed in a file name"));
+                    }
+                    if let Some(c) = n.chars().find(|c| c.is_control()) {
+                        return Err(format!(
+                            "{}: control character U+{:04X} is not allowed in a file name",
+                            escape_controls(path),
+                            c as u32
+                        ));
+                    }
                 }
                 Component::Prefix(pre) => {
                     if !matches!(pre.kind(), Prefix::Disk(_)) || !p.has_root() {
@@ -294,6 +392,19 @@ impl Sandbox {
             Err(format!("{path}: outside the allowed roots"))
         }
     }
+}
+
+/// Why glob refuses the match `p`: a `\` (a separator in every script path) or a control
+/// character (it could forge lines of the report).
+fn unlistable(p: &str) -> Option<String> {
+    let what = if p.contains('\\') {
+        "'\\'"
+    } else if p.contains(char::is_control) {
+        "a control character"
+    } else {
+        return None;
+    };
+    Some(format!("{}: a file name containing {what} is not supported; rename the file", escape_controls(p)))
 }
 
 /// `*` and `?` against a file name. A leading `.` in the name must be matched literally.
@@ -361,6 +472,23 @@ fn len_within(p: &Path, path: &str, max_bytes: u64, limit: &str) -> Result<u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m1b_review_glob_refuses_control_chars_unit() {
+        assert_eq!(unlistable("pages/a.png"), None);
+        assert_eq!(
+            unlistable("pages/b\nwrote x.png").unwrap(),
+            "pages/b\\u{a}wrote x.png: a file name containing a control character is not supported; rename the file"
+        );
+        assert_eq!(
+            unlistable("p/\u{1b}[2J\u{85}.png").unwrap(),
+            "p/\\u{1b}[2J\\u{85}.png: a file name containing a control character is not supported; rename the file"
+        );
+        assert_eq!(
+            unlistable("p/b\\c.png").unwrap(),
+            "p/b\\c.png: a file name containing '\\' is not supported; rename the file"
+        );
+    }
 
     #[test]
     fn reserved_names() {

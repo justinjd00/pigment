@@ -526,7 +526,10 @@ fn m1b_batch_unsupported_ext_up_front() {
     put(&r, "pages/a.png", "lines");
     script(&r, "load(input()) | save(output())");
     let c = cli(&r, &["eval", "s.pig", "--each", "pages/*.png", "--out", "out/{stem}.gif"]);
-    refused(&c, "out/a.gif: unsupported output extension '.gif' (supported: .png, .jpg, .jpeg, .webp)");
+    refused(
+        &c,
+        "--out \"out/{stem}.gif\": out/a.gif: unsupported output extension '.gif' (supported: .png, .jpg, .jpeg, .webp)",
+    );
 }
 
 #[test]
