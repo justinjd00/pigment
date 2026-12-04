@@ -78,7 +78,9 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         Ok(s) => s,
         Err(e) => return usage_error(&e),
     };
-    let limits = Limits::default();
+    // Kernels split work into fixed row bands, so the thread count never changes output.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(pigment_core::par::THREAD_CAP);
+    let limits = Limits { max_threads: threads, ..Limits::default() };
     let bytes = match (kind, value) {
         ("inline", s) => s.as_bytes().to_vec(),
         (_, "-") => {

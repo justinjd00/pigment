@@ -69,6 +69,10 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
 | 2 | usage error |
 | 3 | a check failed; nothing written |
 
+Image kernels run on up to 16 threads (the number of CPU cores). They split every image into
+the same row bands whatever the thread count, so files and reports are byte-identical with
+1 thread or 16, and the memory budget does not depend on it either.
+
 ## Language
 
 - Statements: `name = expr` or `expr`, one per line. A line starting with `|` continues the

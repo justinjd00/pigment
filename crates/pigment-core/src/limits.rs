@@ -17,6 +17,11 @@ pub struct Limits {
     pub max_depth: usize,
     /// Most pixel and encoded-output bytes one eval may hold at once.
     pub max_eval_bytes: u64,
+    /// Most threads one image kernel may use (clamped to `par::THREAD_CAP`). The budget
+    /// never depends on it. Library callers stay single-threaded by default.
+    pub max_threads: usize,
+    /// Most files one batch may match.
+    pub max_batch_files: usize,
 }
 
 impl Default for Limits {
@@ -29,6 +34,8 @@ impl Default for Limits {
             max_ops: 10_000,
             max_depth: 256,
             max_eval_bytes: 2 * 1024 * 1024 * 1024,
+            max_threads: 1,
+            max_batch_files: 10_000,
         }
     }
 }

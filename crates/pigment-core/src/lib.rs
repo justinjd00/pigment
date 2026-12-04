@@ -10,6 +10,7 @@ mod image;
 pub mod kernel;
 mod limits;
 mod mask;
+pub mod par;
 pub mod select;
 
 pub use image::{Image, Rect};

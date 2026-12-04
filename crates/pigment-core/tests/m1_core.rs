@@ -271,11 +271,11 @@ fn m1_other_checks() {
 fn m1_palette_map_picks_nearest_keeps_alpha() {
     let img = fixtures::flats();
     let pal = [[255, 0, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255], [0, 255, 0, 255]];
-    let out = edit::palette_map(&img, &pal, &Mask::full(64, 64));
+    let out = edit::palette_map(&img, &pal, &Mask::full(64, 64), 1);
     assert_eq!(out.pixel(0, 10), [255, 0, 0, 255]);
     assert_eq!(out.pixel(0, 0), [255, 0, 0, 128], "alpha kept");
     assert_eq!(out.pixel(40, 40), [255, 255, 0, 255]);
     assert_eq!(out.pixel(30, 30), [0, 0, 0, 0], "transparent pixels untouched");
-    let only_left = edit::palette_map(&img, &pal, &Mask::from_rect(64, 64, rect(0, 0, 32, 64)).unwrap());
+    let only_left = edit::palette_map(&img, &pal, &Mask::from_rect(64, 64, rect(0, 0, 32, 64)).unwrap(), 3);
     assert_eq!(only_left.pixel(40, 40), img.pixel(40, 40));
 }

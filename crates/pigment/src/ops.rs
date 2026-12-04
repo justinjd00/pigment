@@ -436,7 +436,7 @@ fn op_palette_map(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     };
     let m = resolve(ctx, a, &ms, img.v.width(), img.v.height())?;
     a.reserve(ctx, rgba_bytes(img.v.width(), img.v.height()))?;
-    let out = edit::palette_map(&img.v, &pal, &m.v);
+    let out = edit::palette_map(&img.v, &pal, &m.v, ctx.limits.max_threads);
     ctx.lines.push(format!("l{} palette_map: {}", a.line(), changed_text(&img.v, &out)));
     Ok(Value::Image(ctx.hold_image(out)))
 }
