@@ -302,7 +302,7 @@ fn m1b_save_quality_rules() {
     );
     assert_eq!(
         msg("load(\"lines.png\") | save(\"o\")"),
-        "error l1 c26: o: unsupported output extension '.' (supported: .png, .jpg, .jpeg, .webp)"
+        "error l1 c26: o: no file extension; use .png, .jpg, .jpeg or .webp"
     );
     // The default is q90; the bytes are exactly the encoder's golden output for this fixture.
     run(&r, "load(\"lines.png\") | save(\"d.jpg\")").unwrap();

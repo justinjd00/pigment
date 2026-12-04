@@ -22,6 +22,9 @@ pub struct Header {
     pub alpha: bool,
     /// Upper bound on what the decoder allocates besides the RGBA8 output.
     pub scratch_bytes: u64,
+    /// The part of `scratch_bytes` reserved for WebP lossless (VP8L) Huffman tables: 300 bytes
+    /// per byte of VP8L or ALPH data. 0 for other images.
+    pub tables_bytes: u64,
 }
 
 const MIB: u64 = 1 << 20;
@@ -85,6 +88,7 @@ fn png(b: &[u8]) -> Result<Header, String> {
         channels,
         alpha: channels % 2 == 0,
         scratch_bytes: MIB + 16 * (8 * u64::from(width) + 1) + 3 * exif,
+        tables_bytes: 0,
     })
 }
 
@@ -268,8 +272,15 @@ fn sof(m: u8, seg: &[u8]) -> Result<(Header, Option<[u8; 3]>), String> {
     // Progressive and non-interleaved scans keep every DCT coefficient (2 bytes per sample);
     // MCU padding adds at most 31 px per side.
     let coeffs = 2 * u64::from(nf) * (u64::from(w) + 31) * (u64::from(h) + 31);
-    let header =
-        Header { format: Format::Jpeg, width: w, height: h, channels: nf, alpha: false, scratch_bytes: coeffs + MIB };
+    let header = Header {
+        format: Format::Jpeg,
+        width: w,
+        height: h,
+        channels: nf,
+        alpha: false,
+        scratch_bytes: coeffs + MIB,
+        tables_bytes: 0,
+    };
     Ok((header, ids))
 }
 
@@ -293,22 +304,24 @@ fn webp(b: &[u8]) -> Result<Header, String> {
     let animated = || "unsupported webp: animated; only still images are supported".to_string();
     let no_image = || "bad webp: no image data (VP8/VP8L chunk)".to_string();
     let (fourcc, size, start) = chunk_at(b, 12).ok_or_else(truncated)?;
-    let header = |w: u32, h: u32, alpha: bool, scratch: u64| Header {
+    // `scratch` includes `tables`.
+    let header = |w: u32, h: u32, alpha: bool, scratch: u64, tables: u64| Header {
         format: Format::Webp,
         width: w,
         height: h,
         channels: if alpha { 4 } else { 3 },
         alpha,
         scratch_bytes: scratch + MIB,
+        tables_bytes: tables,
     };
     match fourcc {
         b"VP8 " => {
             let (w, h) = vp8_dims(b, start)?;
-            Ok(header(w, h, false, lossy_scratch(w, h, size)))
+            Ok(header(w, h, false, lossy_scratch(w, h, size), 0))
         }
         b"VP8L" => {
             let (w, h, alpha) = vp8l_dims(b, start)?;
-            Ok(header(w, h, alpha, lossless_scratch(w, h, size)))
+            Ok(header(w, h, alpha, lossless_scratch(w, h, size), vp8l_tables(size)))
         }
         b"VP8X" => {
             let x = b.get(start..start + 10).ok_or_else(truncated)?;
@@ -337,18 +350,19 @@ fn webp(b: &[u8]) -> Result<Header, String> {
                 }
             }
             let (kind, size, start) = image.ok_or_else(no_image)?;
-            let (w, h, scratch) = if kind == b"VP8 " {
+            let (w, h, scratch, tables) = if kind == b"VP8 " {
                 let (w, h) = vp8_dims(b, start)?;
-                let alpha_scratch = if alpha { 5 * px(w, h) + vp8l_tables(alph.unwrap_or(0)) } else { 0 };
-                (w, h, lossy_scratch(w, h, size) + alpha_scratch)
+                let tables = if alpha { vp8l_tables(alph.unwrap_or(0)) } else { 0 };
+                let alpha_scratch = if alpha { 5 * px(w, h) + tables } else { 0 };
+                (w, h, lossy_scratch(w, h, size) + alpha_scratch, tables)
             } else {
                 let (w, h, _) = vp8l_dims(b, start)?;
-                (w, h, lossless_scratch(w, h, size))
+                (w, h, lossless_scratch(w, h, size), vp8l_tables(size))
             };
             if (w, h) != (cw, ch) {
                 return Err(format!("bad webp: canvas is {cw}x{ch} but the image data is {w}x{h}"));
             }
-            Ok(header(w, h, alpha, scratch))
+            Ok(header(w, h, alpha, scratch, tables))
         }
         _ => Err(no_image()),
     }

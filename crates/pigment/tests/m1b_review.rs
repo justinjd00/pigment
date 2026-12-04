@@ -1,5 +1,6 @@
-//! Regression tests for the M1b review, group 2 (batch, sandbox and CLI). Each test is named
-//! after the defect it pins; every hostile input is built here.
+//! Regression tests for the M1b review, groups 2 (batch, sandbox and CLI) and 3 (agent texts,
+//! contracts, docs). Each test is named after the defect it pins; every hostile input is built
+//! here.
 
 use pigment::{BatchFile, BatchSummary, Error, Limits, Report, Sandbox, Session, eval, plan_batch, run_batch};
 use std::fs;
@@ -410,4 +411,142 @@ fn m1b_review_glob_refuses_control_chars() {
         "pages/b\\u{a}wrote x.png: a file name containing a control character is not supported; rename the file"
     );
     assert_eq!(sb(&r).glob("pages/a*.png", 10).unwrap(), ["pages/a.png"]);
+}
+
+// ------------------------------------------------- group 3: agent texts, contracts, docs
+
+/// Review #19: an image piped into a check constructor bound as its first argument. For
+/// `diff_vs` that gave false errors ("'tol' given twice") or, with `diff_vs(tol=2)`, a check
+/// value that never ran: the eval said ok and exited 0.
+#[test]
+fn m1b_review_image_piped_into_check_refused() {
+    let r = root("check_pipe");
+    put(&r, "lines.png", "lines");
+    let pre = "a = load(\"lines.png\")\nr = load(\"lines.png\")\n";
+    let e = |s: &str| run(&r, &format!("{pre}{s}")).unwrap_err().to_string();
+    let teach = |op: &str, ex: &str| format!("{op} is a check; use it inside check(): img | ... | check({ex})");
+    assert_eq!(e("a | blur(150) | diff_vs(r)"), format!("error l3 c17: {}", teach("diff_vs", "diff_vs(ref)")));
+    assert_eq!(e("a | blur(150) | diff_vs(r, tol=2)"), format!("error l3 c17: {}", teach("diff_vs", "diff_vs(ref)")));
+    assert_eq!(e("a | blur(150) | diff_vs(tol=2)"), format!("error l3 c17: {}", teach("diff_vs", "diff_vs(ref)")));
+    assert_eq!(e("a | changed_max(3)"), format!("error l3 c5: {}", teach("changed_max", "changed_max(n)")));
+    assert_eq!(e("a | size_eq(96, 96)"), format!("error l3 c5: {}", teach("size_eq", "size_eq(w, h)")));
+    assert_eq!(e("a | no_new_colors()"), format!("error l3 c5: {}", teach("no_new_colors", "no_new_colors()")));
+    assert_eq!(
+        e("a | unchanged_outside(all(a))"),
+        format!("error l3 c5: {}", teach("unchanged_outside", "unchanged_outside(mask)"))
+    );
+    assert_eq!(
+        e("a | palette_in(all(a), palette(#000))"),
+        format!("error l3 c5: {}", teach("palette_in", "palette_in(mask, palette)"))
+    );
+    // A mask may still be piped into a check that takes one (M1: labels_keep_parentheses...).
+    let ok = run(&r, &format!("{pre}c = all(a) | unchanged_outside()\na | blur(150) | check(c, diff_vs(r, tol=255))"));
+    assert!(ok.is_ok(), "{ok:?}");
+}
+
+/// Review #7 and #20: the sigma error said 0.25-0.29 px was "too small to change an 8-bit
+/// image", but blur at sigma 29 changes pixels. The 30 lower bound stays; the claim goes.
+#[test]
+fn m1b_review_sigma_error_makes_no_false_claim() {
+    use pigment_core::kernel::{blur, blur_work};
+    use pigment_core::{Image, Mask};
+    // The kernel itself changes an opaque 0|255 step at sigma 29.
+    let px: Vec<u8> = (0..16).flat_map(|x| if x < 8 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+    let img = Image::from_rgba8(16, 1, px).unwrap();
+    let out = blur(&img, 29, &Mask::full(16, 1), 1, &blur_work(16, 1, 29));
+    assert_ne!(out.as_rgba8(), img.as_rgba8());
+    let r = root("sigma_text");
+    put(&r, "lines.png", "lines");
+    let msg = |s: &str| run(&r, &format!("page = load(\"lines.png\")\n{s}")).unwrap_err().msg;
+    assert_eq!(
+        msg("page | blur(29)"),
+        "blur: sigma=29 is 0.29 px; sigma is in hundredths of a pixel and must be 30..=2000 (sigma=150 is 1.5 px)"
+    );
+    assert_eq!(
+        msg("page | sharpen(sigma=5)"),
+        "sharpen: sigma=5 is 0.05 px; sigma is in hundredths of a pixel and must be 30..=2000 (sigma=150 is 1.5 px)"
+    );
+}
+
+/// Review #27: output() outside a batch suggested adding --out alone, which the CLI then
+/// refuses ("--out works only with --each").
+#[test]
+fn m1b_review_output_outside_batch_names_each() {
+    let r = root("output_outside");
+    let e = run(&r, "x = output()").unwrap_err().to_string();
+    assert_eq!(
+        e,
+        "error l1 c5: output() works only in a batch: pigment eval script.pig --each \"pages/*.png\" \
+         --out \"out/{stem}.png\""
+    );
+    // In a batch without --out, the --out hint is right and stays.
+    let f = BatchFile { input: "a.png".into(), output: None };
+    let e = Session::default().eval_file("x = output()", &sb(&r), &Limits::default(), &f).unwrap_err();
+    assert_eq!(e.to_string(), "error l1 c5: output() needs --out, e.g. --out \"out/{stem}.png\"");
+}
+
+/// Review #24 (save half): a path without an extension said "unsupported output extension
+/// '.'", and an absurd extension was echoed whole (a 100 KB report).
+#[test]
+fn m1b_review_save_without_extension() {
+    let r = root("save_ext");
+    put(&r, "lines.png", "lines");
+    let e = |s: &str| run(&r, &format!("a = load(\"lines.png\")\n{s}")).unwrap_err();
+    let err = e("a | save(\"o/a\")");
+    assert_eq!(err.to_string(), "error l2 c10: o/a: no file extension; use .png, .jpg, .jpeg or .webp");
+    let long = format!("o/a.{}", "x".repeat(50_000));
+    let err = e(&format!("a | save(\"{long}\")")).to_string();
+    assert!(err.len() < 300, "{} bytes: {}", err.len(), &err[..300]);
+    assert!(err.contains("unsupported output extension '.xxxx"), "{err}");
+    assert!(err.ends_with("(supported: .png, .jpg, .jpeg, .webp)"), "{err}");
+}
+
+/// Review #23: a single load of a lossless WebP failed the budget with the hint "split the
+/// work into several evals", which cannot help; the VP8L table reservation (300x the file
+/// size) is what does not fit.
+#[test]
+fn m1b_review_lossless_webp_budget_names_tables() {
+    let r = root("webp_budget");
+    let bytes = fs::read(repo().join("tests/golden/det_enc_noise.webp")).unwrap();
+    fs::write(r.join("n.webp"), &bytes).unwrap();
+    let h = pigment_io::peek_header(&bytes).unwrap();
+    assert_eq!(h.tables_bytes, 300 * (bytes.len() as u64 - 20), "VP8L chunk bytes x 300");
+    let need = 4 * u64::from(h.width) * u64::from(h.height) + h.scratch_bytes + bytes.len() as u64;
+    let load = |max: u64| eval("load(\"n.webp\")", &sb(&r), &Limits { max_eval_bytes: max, ..Limits::default() });
+    // Fits without the tables: the tables are the problem.
+    let e = load(need - 1).unwrap_err();
+    assert_eq!(
+        e.msg,
+        format!(
+            "load: this eval would hold {need} bytes of images, masks and work space; max is {} (limit \
+             max_eval_bytes). lossless WebP decoding reserves up to 300x the file size; convert it to PNG",
+            need - 1
+        )
+    );
+    // Would not fit even without them: the general hint.
+    let e = load(need - h.tables_bytes - 1).unwrap_err();
+    assert!(e.msg.ends_with("(limit max_eval_bytes). split the work into several evals"), "{}", e.msg);
+    assert!(load(need).is_ok());
+    // Other formats never get the WebP hint.
+    put(&r, "lines.png", "lines");
+    let e = eval("load(\"lines.png\")", &sb(&r), &Limits { max_eval_bytes: 1000, ..Limits::default() }).unwrap_err();
+    assert!(e.msg.ends_with("split the work into several evals"), "{}", e.msg);
+}
+
+/// Review #8: recolor writes the RGB of alpha-0 pixels (M1 behaviour, pinned by
+/// m1_recolor_no_pixel_outside_mask), while the M1b rule said every same-size op keeps those
+/// bytes. The rule is narrowed to the M1b ops; this pins the two behaviours the docs now state.
+#[test]
+fn m1b_review_recolor_transparent_bytes_documented() {
+    let r = root("recolor_alpha0");
+    let mut px = vec![0u8; 3 * 2 * 4];
+    px[..4].copy_from_slice(&[10, 20, 30, 255]);
+    let img = pigment_core::Image::from_rgba8(3, 2, px).unwrap();
+    fs::write(r.join("rc.png"), pigment_io::encode_png(&img).unwrap()).unwrap();
+    // recolor: the five transparent pixels get the new RGB and count as changed.
+    let e = run(&r, "page = load(\"rc.png\")\npage | recolor(all(page), #ff0000) | check(changed_max(1))").unwrap_err();
+    assert_eq!(e.msg, "check changed_max(1) failed: 6 px changed in 0,0,3,2; max is 1");
+    // levels (an M1b op): they keep their bytes.
+    let rep = run(&r, "page = load(\"rc.png\")\npage | levels(20, 235) | check(changed_max(1))").unwrap();
+    assert_eq!(rep.lines[1], "l2 levels in_lo=20 in_hi=235: 1 px changed in 0,0,1,1");
 }

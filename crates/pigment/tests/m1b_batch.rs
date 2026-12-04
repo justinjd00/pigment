@@ -580,7 +580,11 @@ fn m1b_input_output_outside_batch_errors() {
         e("x = input()"),
         "error l1 c5: input() works only in a batch: pigment eval script.pig --each \"pages/*.png\""
     );
-    assert_eq!(e("x = output()"), "error l1 c5: output() needs --out, e.g. --out \"out/{stem}.png\"");
+    assert_eq!(
+        e("x = output()"),
+        "error l1 c5: output() works only in a batch: pigment eval script.pig --each \"pages/*.png\" \
+         --out \"out/{stem}.png\""
+    );
     assert_eq!(e("input = 1"), "error l1 c1: 'input' is an op name; pick another variable name");
     assert_eq!(e("x = output"), "error l1 c5: 'output' is an op; call it: output()");
     assert_eq!(e("x = input(1)"), "error l1 c11: too many arguments; usage: input()");

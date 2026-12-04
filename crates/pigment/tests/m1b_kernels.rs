@@ -354,13 +354,11 @@ fn m1b_fraction_teaching_errors() {
     let msg = |s: &str| run(&r, &format!("page = load(\"lines.png\")\n{s}")).unwrap_err().msg;
     assert_eq!(
         msg("page | blur(20)"),
-        "blur: sigma=20 is 0.20 px, too small to change an 8-bit image; sigma is in hundredths of a pixel \
-         (sigma=150 is 1.5 px)"
+        "blur: sigma=20 is 0.20 px; sigma is in hundredths of a pixel and must be 30..=2000 (sigma=150 is 1.5 px)"
     );
     assert_eq!(
         msg("page | sharpen(sigma=2)"),
-        "sharpen: sigma=2 is 0.02 px, too small to change an 8-bit image; sigma is in hundredths of a pixel \
-         (sigma=150 is 1.5 px)"
+        "sharpen: sigma=2 is 0.02 px; sigma is in hundredths of a pixel and must be 30..=2000 (sigma=150 is 1.5 px)"
     );
     // The lexer: a decimal is an error that teaches the x100 rule, at the number.
     let teach = "decimals are not supported; fractional parameters are in hundredths or percent (gamma=80 is 0.8)";

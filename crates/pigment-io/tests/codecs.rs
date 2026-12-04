@@ -151,7 +151,15 @@ fn bomb_jpeg_ff00_differential() {
     bomb.resize(target, 0);
     bomb.extend_from_slice(&[0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
     assert_eq!(err(&bomb), "bad jpeg: expected a marker at byte 3");
-    let h = Header { format: Format::Jpeg, width: 1, height: 1, channels: 3, alpha: false, scratch_bytes: 0 };
+    let h = Header {
+        format: Format::Jpeg,
+        width: 1,
+        height: 1,
+        channels: 3,
+        alpha: false,
+        scratch_bytes: 0,
+        tables_bytes: 0,
+    };
     let start = std::time::Instant::now();
     assert_eq!(decode_with_header(&bomb, &h).unwrap_err(), "bad jpeg: frame header differs from the first SOF");
     assert!(start.elapsed().as_secs() < 2, "nothing may be decoded");
@@ -234,7 +242,15 @@ fn m1b_webp_header_errors() {
     h.width = 60;
     assert_eq!(decode_with_header(&bytes, &h).unwrap_err(), differs);
     let bytes = input("ff_animated.webp");
-    let h = Header { format: Format::Webp, width: 128, height: 96, channels: 3, alpha: false, scratch_bytes: 0 };
+    let h = Header {
+        format: Format::Webp,
+        width: 128,
+        height: 96,
+        channels: 3,
+        alpha: false,
+        scratch_bytes: 0,
+        tables_bytes: 0,
+    };
     assert_eq!(decode_with_header(&bytes, &h).unwrap_err(), differs);
 }
 

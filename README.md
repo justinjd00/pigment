@@ -8,11 +8,12 @@ by meaning, edit them, and state contracts ("nothing outside this mask changed")
 engine checks. If a check fails, the whole script is rolled back and nothing is written.
 Every run returns a short text report sized for an agent's context window.
 
-> **Status: M1 of 6.** Pigment can load, crop and save PNGs through a sandbox, select pixels
-> by meaning (colour, alpha, flood region, line art, rectangles), combine masks, recolor and
-> palette-map, and check contracts with strict rollback. More formats and ops (M1b), the MCP
-> server (M2) and benchmarks (M3) are next. See [MILESTONES.md](MILESTONES.md). Nothing below
-> claims more than the tests prove.
+> **Status: M1b done; the MCP server (M2) is next.** Pigment loads PNG, JPEG and WebP and
+> saves them through a sandbox, selects pixels by meaning (colour, alpha, flood region, line
+> art, rectangles), combines masks, recolors, palette-maps, resizes, blurs, sharpens, applies
+> levels and curves, composites, checks contracts with strict rollback, and runs one script
+> over many files (batch). Benchmarks follow in M3. See [MILESTONES.md](MILESTONES.md).
+> Nothing below claims more than the tests prove.
 
 ## Example
 
@@ -131,7 +132,7 @@ batch 1 ok, 1 failed: pages/b.png
 | Ops | |
 |---|---|
 | Files | `load(path)` (PNG, JPEG, WebP), `save(img, path, [quality])` (format from the extension: `.png`, `.jpg`/`.jpeg`, `.webp`), `input()` and `output()` (the current file's paths in a batch, see [CLI](#cli)) |
-| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels), `blur(img, sigma, [mask])` (Gaussian), `sharpen(img, amount=100, sigma=100, threshold=0, [mask])` (unsharp mask; alpha never changes), `levels(img, in_lo=0, in_hi=255, gamma=100, out_lo=0, out_hi=255, [mask])` (`out_lo > out_hi` inverts), `curves(img, x,y, x,y, ..., [mask=])` (monotone cubic through the points, flat outside them), `composite(img, top, x=0, y=0, opacity=100, [mask])` (Porter-Duff over; `x`, `y` may be negative, the top is clipped, the result keeps the base size) |
+| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, also of transparent pixels; keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels), `blur(img, sigma, [mask])` (Gaussian), `sharpen(img, amount=100, sigma=100, threshold=0, [mask])` (unsharp mask; alpha never changes), `levels(img, in_lo=0, in_hi=255, gamma=100, out_lo=0, out_hi=255, [mask])` (`out_lo > out_hi` inverts), `curves(img, x,y, x,y, ..., [mask=])` (monotone cubic through the points, flat outside them), `composite(img, top, x=0, y=0, opacity=100, [mask])` (Porter-Duff over; `x`, `y` may be negative, the top is clipped, the result keeps the base size) |
 | Selectors | `color(img, color, tol=0)` (per-channel RGBA tolerance, inclusive), `alpha(img, min=1, max=255)`, `flood(img, x, y, tol=0, conn=4)`, `lines(img, dark=96, soft=160)` (pixels at most `dark` in lightness over white, plus their anti-aliased edge up to `soft`), `bbox(x, y, w, h)`, `all([img])` |
 | Masks | `grow(mask, n=1)`, `shrink(mask, n=1)` (square neighbourhood; the image border never erodes), `components(mask, min=1, [max], conn=8)` (keeps parts by pixel count), `name(mask, "name")` |
 | Values | `palette(color, ...)` (up to 256 colours) |
@@ -147,7 +148,8 @@ an error, not a silent pass. `palette_in` and `no_new_colors` look at the colour
 pixels (alpha > 0); `unchanged_outside` and `changed_max` compare all four channels.
 `diff_vs` compares with an explicit reference image of the same size: at most `max` pixels may
 differ by more than `tol` in any RGBA channel, and two pixels that are both fully transparent
-count as equal.
+count as equal. Checks go inside `check()`: piping an image into one (`img | diff_vs(r)`) is
+an error; piping a mask into one is fine (`m | unchanged_outside()`).
 `name()` keeps a mask for later evals in the same session (the MCP server, M2); a failed eval
 keeps nothing.
 
@@ -157,18 +159,22 @@ in hundredths (`levels(img, gamma=80)` is 0.8 and darkens the midtones, allowed 
 and `amount` and `opacity` in percent (`sharpen(img, amount=150)` pushes each colour 1.5× its
 difference from the blur; `opacity=50` is half). `threshold` (0..255) leaves channels whose
 difference from the blur is smaller. `resize`, `blur` and `sharpen` work on premultiplied
-alpha in integers; a pixel that is fully transparent before and after keeps its bytes, and
-with a mask every pixel outside it stays byte-identical (blur still reads its neighbours).
+alpha in integers. `blur`, `sharpen`, `levels`, `curves` and `composite` keep the bytes of a
+pixel that is fully transparent before and after; `resize` writes `0,0,0,0` for a
+transparent output pixel, and `recolor` sets its RGB. With a mask every pixel outside it
+stays byte-identical (blur still reads its neighbours).
 `levels` and `curves` change the colour of visible pixels only and never alpha. `curves`
 takes its points as positional `x,y` pairs (x strictly increasing, 0..255), so its mask must
 be given by name: `curves(img, 0,0, 128,150, 255,255, mask=m)`.
 
 `load` picks the format from the file's signature. EXIF orientation and ICC profiles are
-ignored; CMYK, RGB-coded, 12-bit, arithmetic and lossless JPEGs and animated WebPs are
-refused. *Known limit:* a JPEG cut inside its image data and then closed with an end marker
-(EOI) loads without error, with wrong pixels below the cut; a JPEG that simply ends early
-fails. `save`
-writes PNG and lossless WebP exactly. JPEG is lossy: baseline 4:4:4 at `quality` 1..100
+ignored; CMYK, YCCK, RGB-coded (Adobe transform 0, or component ids R, G, B), 12-bit,
+arithmetic and lossless JPEGs and animated WebPs are refused. *Known limit:* a JPEG cut
+inside its image data and then closed with an end marker (EOI) loads without error, with
+wrong pixels below the cut; a JPEG that simply ends early fails. Decoding a lossless WebP
+reserves up to 300× its file size for tables, so one over about 6 MB fails the default
+budget (the error says so; convert it to PNG). `save` writes PNG and lossless WebP exactly;
+WebP stores at most 16384 px per side. JPEG is lossy: baseline 4:4:4 at `quality` 1..100
 (default 90, `.jpg`/`.jpeg` only), the report's `wrote` line says so, and an image with any
 pixel that is not fully opaque cannot be saved as JPEG (save it as `.png` or `.webp`).
 

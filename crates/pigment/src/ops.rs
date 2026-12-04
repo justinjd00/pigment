@@ -44,7 +44,17 @@ impl Op {
     pub(crate) fn usage(&self) -> String {
         format!("{}({})", self.name, self.params.iter().map(Param::sig).collect::<Vec<_>>().join(", "))
     }
+
+    /// The call with its required parameters only: `diff_vs(ref)`.
+    pub(crate) fn example(&self) -> String {
+        let req: Vec<&str> = self.params.iter().filter(|p| p.1 == ParamDefault::Req).map(|p| p.0).collect();
+        format!("{}({})", self.name, req.join(", "))
+    }
 }
+
+/// The ops that build a check value for `check(...)`.
+pub(crate) const CHECK_OPS: &[&str] =
+    &["changed_max", "diff_vs", "no_new_colors", "palette_in", "size_eq", "unchanged_outside"];
 
 use ParamDefault::{Int, Opt, Req, Rest};
 
@@ -317,7 +327,13 @@ fn op_load(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let h = pigment_io::peek_header(&bytes).map_err(io)?;
     ctx.limits.check_dims(h.width, h.height).map_err(io)?;
     // The pixels, the decoder's scratch, and the file bytes held while it runs.
-    a.reserve(ctx, rgba_bytes(h.width, h.height) + h.scratch_bytes + bytes.len() as u64)?;
+    let need = rgba_bytes(h.width, h.height) + h.scratch_bytes + bytes.len() as u64;
+    if h.tables_bytes > 0 && ctx.reserve(need - h.tables_bytes, a.span, a.op).is_ok() {
+        // Only the WebP lossless tables do not fit; splitting the eval would not help.
+        let hint = "lossless WebP decoding reserves up to 300x the file size; convert it to PNG";
+        ctx.reserve_hint(need, a.span, a.op, hint)?;
+    }
+    a.reserve(ctx, need)?;
     let img = pigment_io::decode_with_header(&bytes, &h).map_err(io)?;
     ctx.lines.push(format!("l{} load {path} {}x{}", a.line(), img.width(), img.height()));
     Ok(Value::Image(ctx.hold_image(img)))
@@ -392,6 +408,11 @@ fn op_input(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
 fn op_output(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     match ctx.batch.and_then(|f| f.output.as_ref()) {
         Some(o) => Ok(Value::Str(o.clone())),
+        None if ctx.batch.is_none() => Err(Error::script(
+            a.span,
+            "output() works only in a batch: pigment eval script.pig --each \"pages/*.png\" --out \"out/{stem}.png\""
+                .into(),
+        )),
         None => Err(Error::script(a.span, "output() needs --out, e.g. --out \"out/{stem}.png\"".into())),
     }
 }
@@ -565,7 +586,8 @@ fn op_palette_map(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     Ok(Value::Image(ctx.hold_image(out)))
 }
 
-/// `sigma` in hundredths of a pixel, 30..=2000; below 30 the error teaches the unit.
+/// `sigma` in hundredths of a pixel, 30..=2000 (a chosen floor: 0.25-0.29 px still changes a
+/// few levels); below 30 the error teaches the unit.
 fn sigma(a: &Args, i: usize) -> Result<u32, Error> {
     let s = a.slot(i);
     if let Value::Int(n) = s.value
@@ -574,8 +596,8 @@ fn sigma(a: &Args, i: usize) -> Result<u32, Error> {
         return Err(Error::script(
             s.span,
             format!(
-                "{}: sigma={n} is 0.{n:02} px, too small to change an 8-bit image; sigma is in hundredths of a \
-                 pixel (sigma=150 is 1.5 px)",
+                "{}: sigma={n} is 0.{n:02} px; sigma is in hundredths of a pixel and must be 30..=2000 \
+                 (sigma=150 is 1.5 px)",
                 a.op
             ),
         ));

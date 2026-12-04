@@ -210,7 +210,8 @@ Codecs:
   size and must report the same size and components; image-webp must agree on size, alpha
   and "not animated". A VP8X chunk must be exactly 10 bytes and its canvas must equal the
   inner image. VP8L Huffman tables are reserved at `min(300 × chunk bytes, 3 GiB)` (a 3.8 MB
-  file peaked at 689 MB), so lossless WebPs over about 6 MB fail the default budget. WebP
+  file peaked at 689 MB), so lossless WebPs over about 6 MB fail the default budget; when only
+  the tables do not fit, the error says so and suggests PNG (M1b review). WebP
   chunk sizes are clamped to the bytes present. Lossy WebP reserves 4 bytes per chunk byte
   (the last partition is read with `read_to_end`, then copied). PNG decode reserves 1 MiB
   plus 16 rows of `8·w` bytes, plus 3 bytes per eXIf byte present in the file (png buffers
@@ -245,8 +246,16 @@ Kernels:
   **composite:** integer Porter-Duff over, base first, then top; negative offsets clip; no
   overlap is an error. **diff_vs(ref, tol=0, max=0):** a check, Chebyshev RGBA, pairs with
   both alphas 0 are equal, sizes must match.
-- **Same-size ops keep the bytes of pixels that stay alpha 0; masked ops change nothing
-  outside the mask** (blur/sharpen still read neighbours outside it).
+- **The sigma floor of 30 is a choice, not a measurement** (M1b review): 0.25-0.29 px still
+  changes a few levels. Below 30 the error teaches the unit and the range.
+- **blur, sharpen, levels, curves and composite keep the bytes of pixels that stay alpha 0;
+  masked ops change nothing outside the mask** (blur/sharpen still read neighbours outside
+  it). resize writes 0,0,0,0 for a transparent output pixel (same size returns the input).
+  `recolor` (M1) still writes the RGB of transparent pixels, so they count in `changed_*`
+  and `diff_vs`; M4 revisits recolor (M1b review).
+- **An image piped into a check is an error** (M1b review): `img | diff_vs(r)` bound `img` as
+  `ref`, and `img | diff_vs(tol=2)` built a check that never ran. The error says to use it
+  inside `check()`. A mask may still be piped into a check's mask: `m | unchanged_outside()`.
 - **Each kernel reserves its work space from one `Work` struct** before allocating.
 
 Threading and batch:

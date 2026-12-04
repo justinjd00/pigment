@@ -1,7 +1,7 @@
 //! Evaluator: runs statements, collects deferred writes, commits them, builds the report.
 
 use crate::lex::lex;
-use crate::ops::{OPS, Op, ParamDefault};
+use crate::ops::{CHECK_OPS, OPS, Op, ParamDefault};
 use crate::parse::{Arg, BinOp, Call, Expr, Stmt, parse};
 use crate::{Error, ErrorKind, Span, clip, did_you_mean};
 use pigment_core::{Image, Limits, Mask, Rect};
@@ -387,13 +387,18 @@ impl Ctx<'_> {
     /// Refuses to allocate `new_bytes` (output plus work space) if the eval would then hold
     /// more than `max_eval_bytes`, counting every image, mask and pending output still alive.
     pub(crate) fn reserve(&self, new_bytes: u64, span: Span, what: &str) -> Result<(), Error> {
+        self.reserve_hint(new_bytes, span, what, "split the work into several evals")
+    }
+
+    /// [`Self::reserve`] with the last sentence of the error, the one that teaches the fix.
+    pub(crate) fn reserve_hint(&self, new_bytes: u64, span: Span, what: &str, hint: &str) -> Result<(), Error> {
         let live = self.budget.used.get().saturating_add(new_bytes);
         if live > self.budget.max {
             return Err(Error::script(
                 span,
                 format!(
                     "{what}: this eval would hold {live} bytes of images, masks and work space; max is {} \
-                     (limit max_eval_bytes). split the work into several evals",
+                     (limit max_eval_bytes). {hint}",
                     self.budget.max
                 ),
             ));
@@ -528,6 +533,16 @@ impl Ctx<'_> {
             Error::script(c.span, format!("unknown op '{}'. {help}", clip(&c.name, 40)))
         })?;
         self.count_op(c.span)?;
+        // A check never takes the image it checks: `img | diff_vs(r)` would bind img as `ref`
+        // and build a check that nothing runs. (A mask may be piped into a check's mask.)
+        if let Some(Slot { value: Value::Image(_), .. }) = &input
+            && CHECK_OPS.contains(&op.name)
+        {
+            return Err(Error::script(
+                c.span,
+                format!("{} is a check; use it inside check(): img | ... | check({})", op.name, op.example()),
+            ));
+        }
         let label = c.label(input.as_ref().map(|s| s.label.as_str()));
         let mut args = self.bind(op, c.span, input, &c.args)?;
         args.label = label;

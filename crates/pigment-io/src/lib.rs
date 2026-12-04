@@ -68,8 +68,13 @@ pub fn output_format(path: &str, quality: Option<i64>) -> Result<Format, String>
         "png" => Format::Png,
         "jpg" | "jpeg" => Format::Jpeg,
         "webp" => Format::Webp,
+        "" => return Err(format!("{}: no file extension; use .png, .jpg, .jpeg or .webp", clip(path, 120))),
         _ => {
-            return Err(format!("{path}: unsupported output extension '.{ext}' (supported: .png, .jpg, .jpeg, .webp)"));
+            return Err(format!(
+                "{}: unsupported output extension '.{}' (supported: .png, .jpg, .jpeg, .webp)",
+                clip(path, 120),
+                clip(&ext, 20)
+            ));
         }
     };
     match quality {
@@ -79,6 +84,11 @@ pub fn output_format(path: &str, quality: Option<i64>) -> Result<Format, String>
         Some(q) if !(1..=100).contains(&q) => Err(format!("save: quality must be 1..100, got {q}")),
         _ => Ok(f),
     }
+}
+
+/// `s` cut to at most `max` characters, with "..." when cut, so an error stays short.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 3).collect::<String>() + "..." }
 }
 
 /// The largest JPEG file Pigment writes for `px` pixels. Measured worst case: 4.1 bytes per
