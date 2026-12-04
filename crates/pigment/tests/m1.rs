@@ -275,10 +275,25 @@ fn m1_fuzz_10k_scripts_no_panic() {
         "page | crop(0, 0, 1, 1) | blur(2000) | sharpen(1000, 2000, 255)",
         "page | crop(0, 0, 96, 1) | blur(2000, bbox(95, 0, 1, 1)) | sharpen(1000, 30)",
         "page | crop(0, 0, 1, 96) | sharpen(amount=0, sigma=2000, mask=~all())",
+        "page | composite(page, -2147483648, -2147483648)",
+        "page | composite(page, 2147483648, 2147483648, opacity=0)",
+        "page | composite(page, -95, 95, opacity=100, mask=~all())",
+        "page | composite(crop(page, 0, 0, 1, 1), 95, 95)",
+        "page | levels(in_lo=254, in_hi=255, gamma=10, out_lo=255, out_hi=0)",
+        "page | levels(in_lo=0, in_hi=1, gamma=1000)",
+        "page | levels(gamma=0.8)",
+        "page | check(diff_vs(page, 255, 9223372036854775807))",
+        "page | check(diff_vs(crop(page, 0, 0, 1, 1)))",
     ] {
         if let Err(e) = eval(&format!("page = load(\"lines.png\")\n{s}"), &sb, &lim) {
             assert!(!e.msg.is_empty(), "empty error for {s:?}");
         }
+    }
+    // 128 curve points, the most x can hold (one more pair is an error).
+    for n in [128u32, 129] {
+        let pts: Vec<String> = (0..n).map(|i| format!("{},{}", 2 * i, (i * 37) % 256)).collect();
+        let s = format!("page = load(\"lines.png\")\npage | curves({})", pts.join(", "));
+        assert_eq!(eval(&s, &sb, &lim).is_ok(), n == 128, "{n} points");
     }
     let mut rng = Rng::new(0xf022);
     let mut session = Session::default();
@@ -325,6 +340,9 @@ const INTS: &[&str] = &[
     "9223372036854775807",
     "-9223372036854775807",
     "99999999999999999999",
+    "2147483648",
+    "-2147483648",
+    "0.8",
 ];
 const OPS: &[&str] = &[
     "load",
@@ -352,6 +370,10 @@ const OPS: &[&str] = &[
     "resize",
     "blur",
     "sharpen",
+    "levels",
+    "curves",
+    "composite",
+    "diff_vs",
     "fooo",
 ];
 const PARAMS: &[&str] = &[
@@ -373,6 +395,16 @@ const PARAMS: &[&str] = &[
     "sigma",
     "amount",
     "threshold",
+    "in_lo",
+    "in_hi",
+    "gamma",
+    "out_lo",
+    "out_hi",
+    "top",
+    "y",
+    "opacity",
+    "ref",
+    "points",
 ];
 
 fn pick<'a>(rng: &mut Rng, xs: &[&'a str]) -> &'a str {

@@ -91,11 +91,11 @@ the same row bands whatever the thread count, so files and reports are byte-iden
 | Ops | |
 |---|---|
 | Files | `load(path)` (PNG, JPEG, WebP), `save(img, path, [quality])` (format from the extension: `.png`, `.jpg`/`.jpeg`, `.webp`) |
-| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels), `blur(img, sigma, [mask])` (Gaussian), `sharpen(img, amount=100, sigma=100, threshold=0, [mask])` (unsharp mask; alpha never changes) |
+| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels), `blur(img, sigma, [mask])` (Gaussian), `sharpen(img, amount=100, sigma=100, threshold=0, [mask])` (unsharp mask; alpha never changes), `levels(img, in_lo=0, in_hi=255, gamma=100, out_lo=0, out_hi=255, [mask])` (`out_lo > out_hi` inverts), `curves(img, x,y, x,y, ..., [mask=])` (monotone cubic through the points, flat outside them), `composite(img, top, x=0, y=0, opacity=100, [mask])` (Porter-Duff over; `x`, `y` may be negative, the top is clipped, the result keeps the base size) |
 | Selectors | `color(img, color, tol=0)` (per-channel RGBA tolerance, inclusive), `alpha(img, min=1, max=255)`, `flood(img, x, y, tol=0, conn=4)`, `lines(img, dark=96, soft=160)` (pixels at most `dark` in lightness over white, plus their anti-aliased edge up to `soft`), `bbox(x, y, w, h)`, `all([img])` |
 | Masks | `grow(mask, n=1)`, `shrink(mask, n=1)` (square neighbourhood; the image border never erodes), `components(mask, min=1, [max], conn=8)` (keeps parts by pixel count), `name(mask, "name")` |
 | Values | `palette(color, ...)` (up to 256 colours) |
-| Checks | `check(img, checks..., [base])` with `unchanged_outside(mask)`, `palette_in(mask, palette, tol=0)`, `size_eq(w, h)`, `no_new_colors()`, `changed_max(n)` |
+| Checks | `check(img, checks..., [base])` with `unchanged_outside(mask)`, `palette_in(mask, palette, tol=0)`, `size_eq(w, h)`, `no_new_colors()`, `changed_max(n)`, `diff_vs(ref, tol=0, max=0)` |
 
 `[x]` marks an optional argument. `bbox()` and `all()` have no size of their own: they take
 the size of the image or mask they meet (`m & bbox(...)`, `recolor(img, bbox(...), ...)`), and
@@ -105,15 +105,23 @@ image with the **head of its pipe** (in `page | recolor(...) | check(...)`, the 
 `page`), or with `base=` when given. A comparing check whose baseline is the image itself is
 an error, not a silent pass. `palette_in` and `no_new_colors` look at the colour of visible
 pixels (alpha > 0); `unchanged_outside` and `changed_max` compare all four channels.
+`diff_vs` compares with an explicit reference image of the same size: at most `max` pixels may
+differ by more than `tol` in any RGBA channel, and two pixels that are both fully transparent
+count as equal.
 `name()` keeps a mask for later evals in the same session (the MCP server, M2); a failed eval
 keeps nothing.
 
-Fractional values are written ×100: `sigma` is in hundredths of a pixel (`blur(img, 150)` is
-1.5 px, allowed 30..2000) and `amount` in percent (`sharpen(img, amount=150)` pushes each
-colour 1.5× its difference from the blur). `threshold` (0..255) leaves channels whose
+Fractional values are written ×100; there are no decimals (`0.8` is an error that says so).
+`sigma` is in hundredths of a pixel (`blur(img, 150)` is 1.5 px, allowed 30..2000), `gamma`
+in hundredths (`levels(img, gamma=80)` is 0.8 and darkens the midtones, allowed 10..1000),
+and `amount` and `opacity` in percent (`sharpen(img, amount=150)` pushes each colour 1.5× its
+difference from the blur; `opacity=50` is half). `threshold` (0..255) leaves channels whose
 difference from the blur is smaller. `resize`, `blur` and `sharpen` work on premultiplied
 alpha in integers; a pixel that is fully transparent before and after keeps its bytes, and
 with a mask every pixel outside it stays byte-identical (blur still reads its neighbours).
+`levels` and `curves` change the colour of visible pixels only and never alpha. `curves`
+takes its points as positional `x,y` pairs (x strictly increasing, 0..255), so its mask must
+be given by name: `curves(img, 0,0, 128,150, 255,255, mask=m)`.
 
 `load` picks the format from the file's signature. EXIF orientation and ICC profiles are
 ignored; CMYK, 12-bit, arithmetic and lossless JPEGs and animated WebPs are refused. `save`

@@ -137,6 +137,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 out.push((Tok::Str(s), span));
             }
             // A leading '-' is its own token; the parser makes `-` + number a negative number.
+            '0'..='9' | '.' if decimal_at(&chars, i) => return Err(Error::script(span, DECIMALS.into())),
             '0'..='9' => {
                 let mut j = i + 1;
                 while j < chars.len() && chars[j].is_ascii_digit() {
@@ -161,6 +162,15 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
     }
     out.push((Tok::Eof, Span { line, col }));
     Ok(out)
+}
+
+const DECIMALS: &str =
+    "decimals are not supported; fractional parameters are in hundredths or percent (gamma=80 is 0.8)";
+
+/// Whether a decimal number (`0.8`, `.5`) starts at `i`: digits, then `.` and a digit.
+fn decimal_at(chars: &[char], i: usize) -> bool {
+    let j = i + chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+    chars.get(j) == Some(&'.') && chars.get(j + 1).is_some_and(char::is_ascii_digit)
 }
 
 fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
@@ -218,6 +228,15 @@ mod tests {
         assert_eq!(t[0].0, Tok::Str(r"C:\pages\p07.png".into()));
         assert_eq!(t[1].0, Tok::Str(r#"a"b"#.into()));
         assert_eq!(t[2].0, Tok::Str(r"c\d".into()));
+    }
+
+    #[test]
+    fn decimals_teach_the_x100_rule() {
+        let teach = "decimals are not supported; fractional parameters are in hundredths or percent (gamma=80 is 0.8)";
+        for (src, col) in [("levels(gamma=0.8)", 14), ("x = .5", 5), ("blur(img, 12.25)", 11)] {
+            assert_eq!(lex(src).unwrap_err().to_string(), format!("error l1 c{col}: {teach}"), "{src}");
+        }
+        assert_eq!(lex("x = 1.").unwrap_err().to_string(), "error l1 c6: unexpected character '.' (U+002E)");
     }
 
     #[test]

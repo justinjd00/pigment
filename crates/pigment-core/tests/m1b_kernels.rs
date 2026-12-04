@@ -2,7 +2,7 @@
 //! reference, exactness properties, degenerate sizes and the `Work` budget.
 
 use pigment_core::fixtures::Rng;
-use pigment_core::kernel::tables::{K, Taps, gauss_taps, resize_taps, taps_bound};
+use pigment_core::kernel::tables::{K, Taps, curves_lut, gauss_taps, levels_lut, resize_taps, taps_bound};
 use pigment_core::kernel::{Work, blur, blur_work, premultiply, resize, resize_work, sharpen, unpremultiply};
 use pigment_core::{Image, Mask, Rect, edit};
 
@@ -382,6 +382,13 @@ fn m1b_alpha0_bytes_kept() {
         assert!(run_blur(&clear, sigma, &full(&clear), 3) == clear);
         assert!(run_sharpen(&clear, 500, sigma, 0, &full(&clear), 3) == clear);
     }
+    // levels and curves touch only visible pixels.
+    for lut in [levels_lut(0, 255, 100, 255, 0), levels_lut(20, 235, 80, 0, 255), curves_lut(&[(0, 255), (255, 0)])] {
+        assert!(edit::apply_lut(&clear, &lut, &full(&clear), 3) == clear);
+    }
+    // composite: a result with alpha 0 keeps the base bytes (top alpha 1 at 40% over alpha 0).
+    let speck = Image::filled(60, 40, [1, 2, 3, 1]);
+    assert!(edit::composite(&clear, &speck, 0, 0, 40, &full(&clear)).unwrap() == clear);
     // Mixed: wherever the source and the blurred alpha are both 0, the source bytes stay;
     // sharpen keeps every alpha-0 pixel.
     let mut img = noise(120, 90, 13);
@@ -393,6 +400,11 @@ fn m1b_alpha0_bytes_kept() {
     }
     let b = run_blur(&img, 150, &full(&img), 2);
     let s = run_sharpen(&img, 500, 150, 0, &full(&img), 2);
+    let l = edit::apply_lut(&img, &levels_lut(0, 255, 100, 255, 0), &full(&img), 2);
+    for (p, q) in img.as_rgba8().as_chunks::<4>().0.iter().zip(l.as_rgba8().as_chunks::<4>().0) {
+        let want = if p[3] == 0 { *p } else { [255 - p[0], 255 - p[1], 255 - p[2], p[3]] };
+        assert_eq!(*q, want);
+    }
     let (src, b, s) =
         (img.as_rgba8().as_chunks::<4>().0, b.as_rgba8().as_chunks::<4>().0, s.as_rgba8().as_chunks::<4>().0);
     let mut kept = 0;
@@ -446,10 +458,89 @@ fn m1b_threads_kernels_same_bytes() {
             run_blur(&img, 300, &m, t),
             run_sharpen(&img, 150, 100, 2, &all, t),
             run_sharpen(&img, 100, 200, 0, &m, t),
+            edit::apply_lut(&img, &levels_lut(20, 235, 80, 0, 255), &all, t),
+            edit::apply_lut(&img, &curves_lut(&[(0, 0), (64, 40), (255, 255)]), &m, t),
         ]
     };
     let want = run(1);
     for t in [2, 16] {
         assert!(run(t) == want, "{t} threads");
+    }
+}
+
+/// Porter-Duff over in exact rationals (u128), rounded half up: `a = round(255 Ao / D^2)` and
+/// `c = round((c_t S D + c_b Dd (D - S)) / Ao)`; a zero source or a zero result keeps the base.
+fn ref_over(base: [u8; 4], top: [u8; 4], opacity: u32) -> [u8; 4] {
+    let s = u128::from(top[3]) * u128::from(opacity);
+    let (d, dd) = (25_500u128, u128::from(base[3]) * 100);
+    let ao = s * d + dd * (d - s);
+    let a = (510 * ao + d * d) / (2 * d * d);
+    if s == 0 || a == 0 {
+        return base;
+    }
+    let c = |i: usize| ((2 * (u128::from(top[i]) * s * d + u128::from(base[i]) * dd * (d - s)) + ao) / (2 * ao)) as u8;
+    [c(0), c(1), c(2), a as u8]
+}
+
+/// One base pixel under one top pixel.
+fn over1(base: [u8; 4], top: [u8; 4], opacity: u32) -> [u8; 4] {
+    let b = Image::filled(1, 1, base);
+    edit::composite(&b, &Image::filled(1, 1, top), 0, 0, opacity, &full(&b)).unwrap().pixel(0, 0)
+}
+
+#[test]
+fn m1b_composite_exact() {
+    // Base first, then top: a red half-transparent top over a black half-transparent base.
+    assert_eq!(over1([0, 0, 0, 128], [255, 0, 0, 128], 100), [170, 0, 0, 192]);
+    assert_eq!(over1([10, 20, 30, 255], [201, 100, 0, 255], 50), [106, 60, 15, 255]);
+    // An opaque top at full opacity replaces exactly, whatever the base.
+    for base in [[10, 20, 30, 255], [10, 20, 30, 77], [9, 9, 9, 0]] {
+        assert_eq!(over1(base, [200, 100, 0, 255], 100), [200, 100, 0, 255]);
+    }
+    // Opacity 0, a transparent top, or a result with alpha 0 keep the base bytes.
+    assert_eq!(over1([9, 8, 7, 200], [1, 2, 3, 255], 0), [9, 8, 7, 200]);
+    assert_eq!(over1([9, 8, 7, 200], [1, 2, 3, 0], 100), [9, 8, 7, 200]);
+    assert_eq!(over1([9, 8, 7, 0], [1, 2, 3, 1], 40), [9, 8, 7, 0]);
+    for ab in (0..=255u8).step_by(3) {
+        for at in (0..=255u8).step_by(5) {
+            for op in [0u32, 1, 33, 50, 99, 100] {
+                for (cb, ct) in [(0u8, 255u8), (255, 0), (17, 200), (128, 129)] {
+                    let (b, t) = ([cb, 255 - cb, 7, ab], [ct, 3, 255 - ct, at]);
+                    assert_eq!(over1(b, t, op), ref_over(b, t, op), "{b:?} {t:?} {op}");
+                }
+            }
+        }
+    }
+
+    // Placement: top pixel (tx, ty) lands on base pixel (x + tx, y + ty); the rest is clipped.
+    let base = Image::filled(6, 5, [0, 0, 0, 255]);
+    let mut top = Image::filled(4, 3, [0; 4]);
+    for ty in 0..3 {
+        for tx in 0..4 {
+            top.set_pixel(tx, ty, [10 + tx as u8, 20 + ty as u8, 30, 255]);
+        }
+    }
+    let all = full(&base);
+    for (x, y) in [(-2i64, -1i64), (4, 3), (-3, 4), (0, 0), (2, 2)] {
+        let out = edit::composite(&base, &top, x, y, 100, &all).unwrap();
+        for by in 0..5i64 {
+            for bx in 0..6i64 {
+                let (tx, ty) = (bx - x, by - y);
+                let inside = (0..4).contains(&tx) && (0..3).contains(&ty);
+                let want = if inside { top.pixel(tx as u32, ty as u32) } else { [0, 0, 0, 255] };
+                assert_eq!(out.pixel(bx as u32, by as u32), want, "at {x},{y}: base {bx},{by}");
+            }
+        }
+    }
+    // Outside the mask the base stays.
+    let m = Mask::from_rect(6, 5, Rect { x: 0, y: 0, w: 1, h: 5 }).unwrap();
+    let out = edit::composite(&base, &top, 0, 0, 100, &m).unwrap();
+    assert_eq!((out.pixel(0, 0), out.pixel(1, 0)), ([10, 20, 30, 255], [0, 0, 0, 255]));
+    // No overlap at all is an error, also at the extremes of x and y.
+    for (x, y) in [(6i64, 0i64), (-4, 0), (0, 5), (0, -3), (1 << 31, 0), (-(1 << 31), -(1 << 31))] {
+        assert_eq!(
+            edit::composite(&base, &top, x, y, 100, &all).unwrap_err(),
+            format!("top (4x3 at {x},{y}) does not overlap the 6x5 image")
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::eval::{Args, Ctx, ImageV, MaskV, Pending, Shape, Slot, Value, is_op, mask_bytes};
 use crate::{Error, ErrorKind};
+use pigment_core::kernel::tables::{curves_lut, levels_lut};
 use pigment_core::{Image, Mask, Rect, check, edit, kernel, select};
 use pigment_io::normalize_path;
 use std::rc::Rc;
@@ -64,13 +65,33 @@ pub(crate) const OPS: &[Op] = &[
         params: &[p("mask", Req), p("min", Int(1)), p("max", Opt), p("conn", Int(8))],
         run: op_components,
     },
+    Op {
+        name: "composite",
+        params: &[p("img", Req), p("top", Req), p("x", Int(0)), p("y", Int(0)), p("opacity", Int(100)), p("mask", Opt)],
+        run: op_composite,
+    },
     Op { name: "crop", params: &[p("img", Req), p("x", Req), p("y", Req), p("w", Req), p("h", Req)], run: op_crop },
+    Op { name: "curves", params: &[p("img", Req), p("points", Rest), p("mask", Opt)], run: op_curves },
+    Op { name: "diff_vs", params: &[p("ref", Req), p("tol", Int(0)), p("max", Int(0))], run: op_diff_vs },
     Op {
         name: "flood",
         params: &[p("img", Req), p("x", Req), p("y", Req), p("tol", Int(0)), p("conn", Int(4))],
         run: op_flood,
     },
     Op { name: "grow", params: &[p("mask", Req), p("n", Int(1))], run: op_grow },
+    Op {
+        name: "levels",
+        params: &[
+            p("img", Req),
+            p("in_lo", Int(0)),
+            p("in_hi", Int(255)),
+            p("gamma", Int(100)),
+            p("out_lo", Int(0)),
+            p("out_hi", Int(255)),
+            p("mask", Opt),
+        ],
+        run: op_levels,
+    },
     Op { name: "lines", params: &[p("img", Req), p("dark", Int(96)), p("soft", Int(160))], run: op_lines },
     Op { name: "load", params: &[p("path", Req)], run: op_load },
     Op { name: "name", params: &[p("mask", Req), p("name", Req)], run: op_name },
@@ -553,6 +574,104 @@ fn op_sharpen(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     Ok(Value::Image(ctx.hold_image(out)))
 }
 
+/// `lut` applied to the visible pixels of `img` under the optional mask in argument `mask_i`;
+/// the report line shows `detail` after the op name and mask label.
+fn lut_op(ctx: &mut Ctx, a: &Args, img: &ImageV, lut: &[u8; 256], mask_i: usize, detail: &str) -> Result<Value, Error> {
+    let (m, label) = opt_mask(ctx, a, mask_i, &img.v)?;
+    a.reserve(ctx, rgba_bytes(img.v.width(), img.v.height()) + 256)?;
+    let out = edit::apply_lut(&img.v, lut, &m.v, ctx.limits.max_threads);
+    ctx.lines.push(format!("l{} {}{label}{detail}: {}", a.line(), a.op, changed_text(&img.v, &out)));
+    Ok(Value::Image(ctx.hold_image(out)))
+}
+
+fn op_levels(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let img = a.image(0, "img")?;
+    let (in_lo, in_hi) = (a.u8(1, "in_lo")?, a.u8(2, "in_hi")?);
+    if in_lo >= in_hi {
+        return Err(Error::script(a.slot(1).span, format!("levels: in_lo={in_lo} must be < in_hi={in_hi}")));
+    }
+    let g = a.slot(3);
+    if let Value::Int(n) = g.value
+        && (0..10).contains(&n)
+    {
+        return Err(Error::script(
+            g.span,
+            format!("levels: gamma={n} is 0.{n:02}; gamma is in hundredths (gamma=80 is 0.8) and must be 10..=1000"),
+        ));
+    }
+    let gamma = a.int_in(3, "gamma", 10, 1000)? as u32;
+    let (out_lo, out_hi) = (a.u8(4, "out_lo")?, a.u8(5, "out_hi")?);
+    let detail =
+        non_default(a, &[(1, "in_lo", 0), (2, "in_hi", 255), (3, "gamma", 100), (4, "out_lo", 0), (5, "out_hi", 255)]);
+    lut_op(ctx, a, &img, &levels_lut(in_lo, in_hi, gamma, out_lo, out_hi), 6, &detail)
+}
+
+fn op_curves(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let img = a.image(0, "img")?;
+    let mut v = Vec::with_capacity(a.rest.len());
+    for (k, s) in a.rest.iter().enumerate() {
+        let name = if k % 2 == 0 { "x" } else { "y" };
+        match &s.value {
+            Value::Int(n) if (0..=255).contains(n) => v.push(*n as u8),
+            Value::Int(n) => return Err(Error::script(s.span, format!("curves: {name}={n} must be 0..=255"))),
+            Value::Mask(_) | Value::Shape(_) => {
+                return Err(Error::script(
+                    s.span,
+                    format!("curves: points must be ints, got mask; give a mask by name: mask={}", s.label),
+                ));
+            }
+            other => {
+                return Err(Error::script(s.span, format!("curves: points must be ints, got {}", other.type_name())));
+            }
+        }
+    }
+    if v.len() % 2 == 1 {
+        let last = a.rest.last().expect("odd count").span;
+        return Err(Error::script(last, format!("curves: points are x,y pairs; got {} numbers", v.len())));
+    }
+    if v.len() < 4 {
+        return Err(Error::script(
+            a.span,
+            "curves: give at least 2 points as x,y pairs, e.g. curves(img, 0,0, 128,150, 255,255)".into(),
+        ));
+    }
+    let pts: Vec<(u8, u8)> = v.as_chunks::<2>().0.iter().map(|&[x, y]| (x, y)).collect();
+    for k in 1..pts.len() {
+        if pts[k].0 <= pts[k - 1].0 {
+            return Err(Error::script(
+                a.rest[2 * k].span,
+                format!("curves: x={} must be greater than the previous point's x={}", pts[k].0, pts[k - 1].0),
+            ));
+        }
+    }
+    let text: Vec<String> = pts.iter().map(|(x, y)| format!("{x},{y}")).collect();
+    let detail = format!(" {}", crate::clip(&text.join(" "), 48));
+    lut_op(ctx, a, &img, &curves_lut(&pts), 2, &detail)
+}
+
+/// The largest `x`/`y` offset of a composite: 2^31 either way.
+const MAX_OFFSET: i64 = 1 << 31;
+
+fn op_composite(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let (img, top) = (a.image(0, "img")?, a.image(1, "top")?);
+    let (x, y) = (a.int_in(2, "x", -MAX_OFFSET, MAX_OFFSET)?, a.int_in(3, "y", -MAX_OFFSET, MAX_OFFSET)?);
+    let opacity = a.int_in(4, "opacity", 0, 100)? as u32;
+    let (m, label) = opt_mask(ctx, a, 5, &img.v)?;
+    a.reserve(ctx, rgba_bytes(img.v.width(), img.v.height()))?;
+    let out = edit::composite(&img.v, &top.v, x, y, opacity, &m.v)
+        .map_err(|e| Error::script(a.span, format!("composite: {e}")))?;
+    // The mask goes last here, so it cannot be read as the top image.
+    let mask = if label.is_empty() { String::new() } else { format!(" mask={}", label.trim_start()) };
+    ctx.lines.push(format!(
+        "l{} composite {} at {x},{y}{}{mask}: {}",
+        a.line(),
+        a.slot(1).label,
+        non_default(a, &[(4, "opacity", 100)]),
+        changed_text(&img.v, &out)
+    ));
+    Ok(Value::Image(ctx.hold_image(out)))
+}
+
 fn op_palette(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
     if a.rest.is_empty() {
         return Err(Error::script(a.span, "palette: give at least one colour".into()));
@@ -615,6 +734,8 @@ enum CheckKind {
     SizeEq(u32, u32),
     NoNewColors,
     ChangedMax(u64),
+    /// The reference is held, so it counts toward the budget while the check lives.
+    DiffVs(ImageV, u8, u64),
 }
 
 impl CheckSpec {
@@ -656,6 +777,11 @@ fn op_no_new_colors(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
 
 fn op_changed_max(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
     Ok(check_value(a, CheckKind::ChangedMax(a.int_in(0, "n", 0, i64::MAX)? as u64)))
+}
+
+fn op_diff_vs(_: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    let kind = CheckKind::DiffVs(a.image(0, "ref")?, a.u8(1, "tol")?, a.int_in(2, "max", 0, i64::MAX)? as u64);
+    Ok(check_value(a, kind))
 }
 
 fn op_check(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
@@ -728,6 +854,7 @@ fn op_check(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
             CheckKind::SizeEq(cw, ch) => check::size_eq(&img.v, *cw, *ch),
             CheckKind::NoNewColors => check::no_new_colors(need(), &img.v),
             CheckKind::ChangedMax(n) => check::changed_max(need(), &img.v, *n),
+            CheckKind::DiffVs(r, tol, max) => check::diff_vs(&img.v, &r.v, *tol, *max),
         };
         if let Err(why) = r {
             failures.push(format!("check {} failed: {why}", c.label));

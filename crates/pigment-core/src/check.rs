@@ -164,3 +164,36 @@ pub fn size_eq(img: &Image, w: u32, h: u32) -> Result<(), String> {
     }
     Err(format!("image is {}x{}, expected {w}x{h}", img.width(), img.height()))
 }
+
+/// At most `max` pixels differ from `reference` by more than `tol` in any channel (Chebyshev
+/// RGBA distance). A pair where both pixels have alpha 0 counts as equal.
+pub fn diff_vs(img: &Image, reference: &Image, tol: u8, max: u64) -> Result<(), String> {
+    if (img.width(), img.height()) != (reference.width(), reference.height()) {
+        return Err(format!(
+            "image is {}x{} but the reference is {}x{}; the sizes must match",
+            img.width(),
+            img.height(),
+            reference.width(),
+            reference.height()
+        ));
+    }
+    let (px, rf) = (pixels(img), pixels(reference));
+    let dist = |i: usize| if px[i][3] == 0 && rf[i][3] == 0 { 0 } else { cheb(&px[i], &rf[i], 4) };
+    let over = || (0..px.len()).filter(|&i| dist(i) > tol);
+    let n = over().count() as u64;
+    if n <= max {
+        return Ok(());
+    }
+    let w = img.width() as usize;
+    let coords: Vec<String> = over().take(SHOW).map(|i| format!("{},{}", i % w, i / w)).collect();
+    let first = if n > SHOW as u64 { format!(", first {SHOW}") } else { String::new() };
+    // The largest distance; the first pixel with it on ties.
+    let (d, at) = over().map(|i| (dist(i), i)).fold((0, 0), |b, c| if c.0 > b.0 { c } else { b });
+    Err(format!(
+        "{n} px differ by more than {tol} in {}{first}: {}; largest {d} at {},{}; max is {max}",
+        bbox_text(bbox_of(img.width(), over())),
+        coords.join(" "),
+        at % w,
+        at / w
+    ))
+}
