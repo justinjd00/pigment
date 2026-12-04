@@ -164,3 +164,12 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
   long or misleading messages. All are fixed with regression tests in
   `crates/pigment/tests/m1_hardening.rs`, except: `name()` may rebind a variable of another
   type, and `-9223372036854775808` cannot be written (both low; left as is).
+
+## 2026-12-04 — M1 report answered
+
+- **The owner replied "ja" to the M1 report.** Read as: the six provisional syntax points of
+  M1 (precedence, `-` only before numbers, no operator after a stage, variadic
+  `check`/`palette` with `base=`, `name()` binds a variable, size-less `bbox`/`all` with
+  `all(img)`, `[x]` for optional arguments) are confirmed, and **batch is variant b**: a CLI
+  (later MCP) parameter that runs the same script once per input file, with no new language
+  construct.
