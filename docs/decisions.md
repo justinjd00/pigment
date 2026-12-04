@@ -134,7 +134,8 @@ regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/test
   transparent pixel has no visible colour. `unchanged_outside` and `changed_max` compare all
   four bytes. `palette_map` picks the nearest colour by squared RGB distance (first wins ties);
   `palette_in`'s "nearest … off N" uses Chebyshev so that `tol=N` would accept it.
-- **`recolor` sets RGB and keeps each pixel's alpha.** On opaque anti-aliased line art this
+- **`recolor` sets RGB and keeps each pixel's alpha** (transparent pixels keep their bytes
+  since the M1b review). On opaque anti-aliased line art this
   turns soft edge pixels into solid colour. Recoloring that keeps anti-aliasing is the house
   colour rule question for M4 and is not guessed here.
 - **`lines(img, dark=96, soft=160)`:** lightness is integer BT.601 luma blended over white by
@@ -248,11 +249,10 @@ Kernels:
   both alphas 0 are equal, sizes must match.
 - **The sigma floor of 30 is a choice, not a measurement** (M1b review): 0.25-0.29 px still
   changes a few levels. Below 30 the error teaches the unit and the range.
-- **blur, sharpen, levels, curves and composite keep the bytes of pixels that stay alpha 0;
-  masked ops change nothing outside the mask** (blur/sharpen still read neighbours outside
-  it). resize writes 0,0,0,0 for a transparent output pixel (same size returns the input).
-  `recolor` (M1) still writes the RGB of transparent pixels, so they count in `changed_*`
-  and `diff_vs`; M4 revisits recolor (M1b review).
+- **Same-size ops keep the bytes of pixels that stay alpha 0; masked ops change nothing
+  outside the mask** (blur/sharpen still read neighbours outside it). `recolor` follows this
+  too since the M1b review (it rewrote their RGB, so invisible pixels counted in `changed_*`).
+  resize writes 0,0,0,0 for a transparent output pixel (same size returns the input).
 - **An image piped into a check is an error** (M1b review): `img | diff_vs(r)` bound `img` as
   `ref`, and `img | diff_vs(tol=2)` built a check that never ran. The error says to use it
   inside `check()`. A mask may still be piped into a check's mask: `m | unchanged_outside()`.

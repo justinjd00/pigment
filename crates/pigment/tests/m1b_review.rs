@@ -533,20 +533,18 @@ fn m1b_review_lossless_webp_budget_names_tables() {
     assert!(e.msg.ends_with("split the work into several evals"), "{}", e.msg);
 }
 
-/// Review #8: recolor writes the RGB of alpha-0 pixels (M1 behaviour, pinned by
-/// m1_recolor_no_pixel_outside_mask), while the M1b rule said every same-size op keeps those
-/// bytes. The rule is narrowed to the M1b ops; this pins the two behaviours the docs now state.
+/// Review #8: recolor rewrote the RGB of alpha-0 pixels, so invisible changes counted in
+/// changed_* and diff_vs, against the M1b rule that same-size ops keep those bytes.
 #[test]
-fn m1b_review_recolor_transparent_bytes_documented() {
+fn m1b_review_recolor_keeps_transparent_bytes() {
     let r = root("recolor_alpha0");
     let mut px = vec![0u8; 3 * 2 * 4];
     px[..4].copy_from_slice(&[10, 20, 30, 255]);
     let img = pigment_core::Image::from_rgba8(3, 2, px).unwrap();
     fs::write(r.join("rc.png"), pigment_io::encode_png(&img).unwrap()).unwrap();
-    // recolor: the five transparent pixels get the new RGB and count as changed.
-    let e = run(&r, "page = load(\"rc.png\")\npage | recolor(all(page), #ff0000) | check(changed_max(1))").unwrap_err();
-    assert_eq!(e.msg, "check changed_max(1) failed: 6 px changed in 0,0,3,2; max is 1");
-    // levels (an M1b op): they keep their bytes.
+    let rep = run(&r, "page = load(\"rc.png\")\npage | recolor(all(page), #ff0000) | check(changed_max(1))").unwrap();
+    assert_eq!(rep.lines[1], "l2 recolor all(page): 1 px changed in 0,0,1,1");
+    // Same as levels, an M1b op.
     let rep = run(&r, "page = load(\"rc.png\")\npage | levels(20, 235) | check(changed_max(1))").unwrap();
     assert_eq!(rep.lines[1], "l2 levels in_lo=20 in_hi=235: 1 px changed in 0,0,1,1");
 }

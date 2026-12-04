@@ -13,9 +13,10 @@ fn map_masked(img: &Image, mask: &Mask, f: impl Fn([u8; 4]) -> [u8; 4]) -> Image
     Image::from_rgba8(img.width(), img.height(), data).expect("same size")
 }
 
-/// Sets the colour of every masked pixel to `rgb`, keeping each pixel's alpha.
+/// Sets the colour of every masked, visible (alpha > 0) pixel to `rgb`, keeping each pixel's
+/// alpha. Transparent pixels keep their bytes.
 pub fn recolor(img: &Image, mask: &Mask, rgb: [u8; 3]) -> Image {
-    map_masked(img, mask, |p| [rgb[0], rgb[1], rgb[2], p[3]])
+    map_masked(img, mask, |p| if p[3] == 0 { p } else { [rgb[0], rgb[1], rgb[2], p[3]] })
 }
 
 /// Replaces the colour of every masked, visible (alpha > 0) pixel with the nearest palette

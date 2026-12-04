@@ -132,7 +132,7 @@ batch 1 ok, 1 failed: pages/b.png
 | Ops | |
 |---|---|
 | Files | `load(path)` (PNG, JPEG, WebP), `save(img, path, [quality])` (format from the extension: `.png`, `.jpg`/`.jpeg`, `.webp`), `input()` and `output()` (the current file's paths in a batch, see [CLI](#cli)) |
-| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, also of transparent pixels; keeps each pixel's alpha), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels), `blur(img, sigma, [mask])` (Gaussian), `sharpen(img, amount=100, sigma=100, threshold=0, [mask])` (unsharp mask; alpha never changes), `levels(img, in_lo=0, in_hi=255, gamma=100, out_lo=0, out_hi=255, [mask])` (`out_lo > out_hi` inverts), `curves(img, x,y, x,y, ..., [mask=])` (monotone cubic through the points, flat outside them), `composite(img, top, x=0, y=0, opacity=100, [mask])` (Porter-Duff over; `x`, `y` may be negative, the top is clipped, the result keeps the base size) |
+| Images | `crop(img, x, y, w, h)`, `resize(img, [w], [h])` (Lanczos3 on premultiplied alpha; give one side to keep the aspect ratio), `recolor(img, mask, to)` (sets RGB, keeps each pixel's alpha, skips transparent pixels), `palette_map(img, palette, mask=all)` (nearest colour by RGB distance, keeps alpha, skips transparent pixels), `blur(img, sigma, [mask])` (Gaussian), `sharpen(img, amount=100, sigma=100, threshold=0, [mask])` (unsharp mask; alpha never changes), `levels(img, in_lo=0, in_hi=255, gamma=100, out_lo=0, out_hi=255, [mask])` (`out_lo > out_hi` inverts), `curves(img, x,y, x,y, ..., [mask=])` (monotone cubic through the points, flat outside them), `composite(img, top, x=0, y=0, opacity=100, [mask])` (Porter-Duff over; `x`, `y` may be negative, the top is clipped, the result keeps the base size) |
 | Selectors | `color(img, color, tol=0)` (per-channel RGBA tolerance, inclusive), `alpha(img, min=1, max=255)`, `flood(img, x, y, tol=0, conn=4)`, `lines(img, dark=96, soft=160)` (pixels at most `dark` in lightness over white, plus their anti-aliased edge up to `soft`), `bbox(x, y, w, h)`, `all([img])` |
 | Masks | `grow(mask, n=1)`, `shrink(mask, n=1)` (square neighbourhood; the image border never erodes), `components(mask, min=1, [max], conn=8)` (keeps parts by pixel count), `name(mask, "name")` |
 | Values | `palette(color, ...)` (up to 256 colours) |
@@ -159,10 +159,10 @@ in hundredths (`levels(img, gamma=80)` is 0.8 and darkens the midtones, allowed 
 and `amount` and `opacity` in percent (`sharpen(img, amount=150)` pushes each colour 1.5× its
 difference from the blur; `opacity=50` is half). `threshold` (0..255) leaves channels whose
 difference from the blur is smaller. `resize`, `blur` and `sharpen` work on premultiplied
-alpha in integers. `blur`, `sharpen`, `levels`, `curves` and `composite` keep the bytes of a
-pixel that is fully transparent before and after; `resize` writes `0,0,0,0` for a
-transparent output pixel, and `recolor` sets its RGB. With a mask every pixel outside it
-stays byte-identical (blur still reads its neighbours).
+alpha in integers. Ops that keep the image size (`recolor`, `palette_map`, `blur`,
+`sharpen`, `levels`, `curves`, `composite`) keep the bytes of a pixel that is fully
+transparent before and after; `resize` writes `0,0,0,0` for a transparent output pixel.
+With a mask every pixel outside it stays byte-identical (blur still reads its neighbours).
 `levels` and `curves` change the colour of visible pixels only and never alpha. `curves`
 takes its points as positional `x,y` pairs (x strictly increasing, 0..255), so its mask must
 be given by name: `curves(img, 0,0, 128,150, 255,255, mask=m)`.

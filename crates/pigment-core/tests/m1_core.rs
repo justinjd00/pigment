@@ -52,7 +52,9 @@ fn m1_recolor_no_pixel_outside_mask() {
                 for x in 0..img.width() {
                     let (a, b) = (img.pixel(x, y), out.pixel(x, y));
                     if m.get(x, y) {
-                        assert_eq!(b, [to[0], to[1], to[2], a[3]], "{name} mask {i} at {x},{y}: inside");
+                        // A transparent pixel keeps its bytes (M1b review #8).
+                        let want = if a[3] == 0 { a } else { [to[0], to[1], to[2], a[3]] };
+                        assert_eq!(b, want, "{name} mask {i} at {x},{y}: inside");
                     } else {
                         assert_eq!(a, b, "{name} mask {i} at {x},{y}: outside changed");
                     }
