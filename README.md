@@ -108,7 +108,7 @@ cargo build --release   # one binary: target/release/pigment
 cargo test --workspace  # PIGMENT_BLESS=1 regenerates fixtures and golden files
 ```
 
-Release binary after M0: about 450 KB (Windows, x86_64).
+Release binary after M0 (CI, x86_64): 523 KB on Windows, 645 KB on Linux.
 
 ## Credits
 
