@@ -39,21 +39,37 @@ pub struct Error {
     pub kind: ErrorKind,
     pub span: Option<Span>,
     pub msg: String,
+    /// Files already written when the failure happened. Empty unless renaming finished
+    /// outputs into place failed partway (disk full, permissions).
+    pub written: Vec<String>,
 }
 
 impl Error {
+    pub(crate) fn new(kind: ErrorKind, span: Option<Span>, msg: String) -> Error {
+        Error { kind, span, msg, written: Vec::new() }
+    }
+
     pub(crate) fn script(span: Span, msg: String) -> Error {
-        Error { kind: ErrorKind::Script, span: Some(span), msg }
+        Error::new(ErrorKind::Script, Some(span), msg)
     }
 
     pub(crate) fn io(span: Span, msg: String) -> Error {
-        Error { kind: ErrorKind::Io, span: Some(span), msg }
+        Error::new(ErrorKind::Io, Some(span), msg)
     }
 
     /// The CLI exit code for this error.
     pub fn exit_code(&self) -> u8 {
         match self.kind {
             ErrorKind::Script | ErrorKind::Io => 1,
+        }
+    }
+
+    /// The closing line of an error report: what is on disk now.
+    pub fn disk_state(&self) -> String {
+        if self.written.is_empty() {
+            "(nothing written)".into()
+        } else {
+            format!("(partial write: {})", self.written.join(" "))
         }
     }
 }
@@ -92,4 +108,25 @@ pub(crate) fn did_you_mean<'a>(word: &str, candidates: impl IntoIterator<Item = 
         .min()
         .map(|(_, c)| format!("did you mean {c}? "))
         .unwrap_or_default()
+}
+
+/// Turns raw script bytes into text: checks `max_script_bytes`, then UTF-8.
+/// Errors exit with code 1 like any other script error.
+pub fn script_from_bytes(bytes: Vec<u8>, limits: &Limits) -> Result<String, Error> {
+    if bytes.len() > limits.max_script_bytes {
+        return Err(script_too_long(limits));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        let at = e.utf8_error().valid_up_to();
+        Error::new(ErrorKind::Script, None, format!("script is not UTF-8 (bad byte at offset {at})"))
+    })
+}
+
+/// The error for a script over `max_script_bytes`.
+pub fn script_too_long(limits: &Limits) -> Error {
+    Error::new(
+        ErrorKind::Script,
+        None,
+        format!("script is more than {} bytes (limit max_script_bytes)", limits.max_script_bytes),
+    )
 }

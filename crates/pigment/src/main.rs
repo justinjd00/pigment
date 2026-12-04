@@ -1,7 +1,7 @@
 //! `pigment` command-line interface.
 #![forbid(unsafe_code)]
 
-use pigment::{Limits, Sandbox, eval};
+use pigment::{Error, Limits, Sandbox, eval, script_from_bytes, script_too_long};
 use std::io::Read;
 use std::process::ExitCode;
 
@@ -18,8 +18,19 @@ fn usage_error(msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+fn report_error(e: &Error) -> ExitCode {
+    println!("{e}\n{}", e.disk_state());
+    ExitCode::from(e.exit_code())
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => args.push(s),
+            Err(a) => return usage_error(&format!("argument {a:?} is not valid UTF-8")),
+        }
+    }
     match args.first().map(String::as_str) {
         Some("eval") => cmd_eval(&args[1..]),
         Some("-h" | "--help" | "help") => {
@@ -66,31 +77,32 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         Err(e) => return usage_error(&e),
     };
     let limits = Limits::default();
-    let script = match (kind, value) {
-        ("inline", s) => s.to_string(),
+    let bytes = match (kind, value) {
+        ("inline", s) => s.as_bytes().to_vec(),
         (_, "-") => {
-            let mut s = String::new();
-            if let Err(e) = std::io::stdin().take(limits.max_script_bytes as u64 + 1).read_to_string(&mut s) {
-                return usage_error(&format!("reading stdin: {e}"));
+            let mut b = Vec::new();
+            if let Err(e) = std::io::stdin().take(limits.max_script_bytes as u64 + 1).read_to_end(&mut b) {
+                return usage_error(&format!("reading stdin: {}", pigment_io::io_msg(&e)));
             }
-            s
+            b
         }
-        (_, path) => match sandbox.read_file(path, limits.max_script_bytes as u64) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => return usage_error(&format!("{path}: script is not UTF-8")),
-            },
+        // The script file must exist inside a root (exit 2 if not); its size and encoding are
+        // script errors (exit 1), the same as for -e and stdin.
+        (_, path) => match sandbox.read_file(path, limits.max_script_bytes as u64 + 1, "max_script_bytes") {
+            Ok(b) => b,
+            Err(e) if e.contains("(limit max_script_bytes)") => return report_error(&script_too_long(&limits)),
             Err(e) => return usage_error(&e),
         },
+    };
+    let script = match script_from_bytes(bytes, &limits) {
+        Ok(s) => s,
+        Err(e) => return report_error(&e),
     };
     match eval(&script, &sandbox, &limits) {
         Ok(report) => {
             print!("{report}");
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            println!("{e}\n(nothing written)");
-            ExitCode::from(e.exit_code())
-        }
+        Err(e) => report_error(&e),
     }
 }

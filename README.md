@@ -66,15 +66,20 @@ pigment eval (<script.pig> | -e <script> | -) [--root <dir>]...
   dependency would pull in an async runtime or HTTP stack.
 - **Sandboxed files.** Every path, including the script file, must resolve inside an
   allowed root (`--root`, default: current directory). Paths are canonicalized (symlinks and
-  junctions resolved) and compared component-wise, case-insensitively on Windows. `..`,
-  NTFS alternate streams and device names (`CON`, `NUL`, …) are refused. Writes go to a temp
-  file and are renamed into place, and never through a symlink.
+  junctions resolved) and compared component-wise. `..`, UNC/device/verbatim paths
+  (`\\host\share`, `\\?\`), NTFS alternate streams, names ending in `.` or space, and device
+  names (`CON`, `NUL`, `COM¹`, …) are refused before the filesystem is touched, so no script
+  path can reach the network. `\` and `/` are both separators on every OS. Writes never go
+  through a symlink.
   *Known limit:* check-then-open leaves a small race (TOCTOU) against a process that swaps
   directories for symlinks at the same moment.
-- **Decompression bombs.** Image size is checked from the header before any pixel buffer is
-  allocated (defaults: 256 MiB file, 100 megapixels, 32768 px per side). PNG text and ICC
-  chunks are skipped unread.
-- **Transactions.** Files are written only after every statement succeeded.
+- **Decompression bombs and runaway scripts.** Image size is checked from the header before
+  any pixel buffer is allocated. Defaults: 256 MiB per file, 100 megapixels and 32768 px per
+  side per image, 2 GiB of images per eval, 256 KiB per script, 10,000 op calls, nesting depth
+  256. PNG text and ICC chunks are skipped unread.
+- **Transactions.** Files are written only after every statement succeeded: first all as temp
+  files, then renamed into place. Conflicting saves (same file twice, a file another save needs
+  as a directory) fail at `save()`, before anything is written.
 - **`#![forbid(unsafe_code)]`** in every Pigment crate.
 
 ### Dependencies with `unsafe`

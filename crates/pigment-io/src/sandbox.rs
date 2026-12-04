@@ -1,19 +1,73 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Confines all file access to a set of allowed root directories.
 ///
-/// Relative script paths resolve against the first root. Every path is canonicalized
-/// (symlinks and junctions resolved) and then compared component by component with the
-/// canonical roots, case-insensitively on Windows.
+/// Script paths use `/` (a `\` is read as `/` on every OS). Relative paths resolve against the
+/// first root; absolute paths must be plain local paths (`/x/y` or `C:/x/y`). UNC, device and
+/// verbatim (`\\?\`) paths are refused before any filesystem call, so no path can reach the
+/// network. Every path is canonicalized (symlinks and junctions resolved) and compared
+/// component by component with the canonical roots.
 ///
-/// Known limit: a path is checked and then opened, so a process that swaps a directory
-/// for a symlink between the two steps can still race the check (TOCTOU). Writes narrow
-/// the window by going through a fresh temp file in the already-checked directory.
+/// Known limit: a path is checked and then opened, so a process that swaps a directory for a
+/// symlink between the two steps can still race the check (TOCTOU). Writes narrow the window
+/// by going through a fresh temp file in the already-checked directory.
 #[derive(Clone, Debug)]
 pub struct Sandbox {
     roots: Vec<PathBuf>,
+}
+
+/// A file written to a temp name next to its target, waiting for [`StagedWrite::commit`].
+/// Dropping it without committing deletes the temp file.
+#[derive(Debug)]
+pub struct StagedWrite {
+    tmp: Option<PathBuf>,
+    target: PathBuf,
+    path: String,
+}
+
+impl StagedWrite {
+    /// Renames the temp file onto the target.
+    pub fn commit(mut self) -> Result<(), String> {
+        let tmp = self.tmp.take().expect("staged write has a temp file");
+        fs::rename(&tmp, &self.target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("{}: {}", self.path, io_msg(&e))
+        })
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Normalizes a script path: `\` becomes `/`. Used for display and for comparing paths.
+pub fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// A short, fixed English description of an I/O error, so reports do not depend on the OS
+/// or its language.
+pub fn io_msg(e: &io::Error) -> String {
+    use io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => "not found".into(),
+        K::PermissionDenied => "permission denied".into(),
+        K::AlreadyExists => "already exists".into(),
+        K::NotADirectory => "a parent is not a directory".into(),
+        K::IsADirectory => "is a directory".into(),
+        K::DirectoryNotEmpty => "directory not empty".into(),
+        K::StorageFull => "disk full".into(),
+        K::ReadOnlyFilesystem => "read-only file system".into(),
+        K::InvalidFilename => "invalid file name".into(),
+        K::UnexpectedEof => "unexpected end of file".into(),
+        k => format!("I/O error ({k:?})"),
+    }
 }
 
 impl Sandbox {
@@ -25,7 +79,7 @@ impl Sandbox {
         let mut canon = Vec::new();
         for r in roots {
             let r = r.as_ref();
-            let c = dunce::canonicalize(r).map_err(|e| format!("root {}: {e}", r.display()))?;
+            let c = dunce::canonicalize(r).map_err(|e| format!("root {}: {}", r.display(), io_msg(&e)))?;
             if !c.is_dir() {
                 return Err(format!("root {} is not a directory", r.display()));
             }
@@ -42,14 +96,18 @@ impl Sandbox {
     /// Resolves an existing file for reading.
     pub fn resolve_read(&self, path: &str) -> Result<PathBuf, String> {
         let full = self.join(path)?;
-        let c = dunce::canonicalize(&full).map_err(|e| format!("{path}: {e}"))?;
+        let c = dunce::canonicalize(&full).map_err(|e| format!("{path}: {}", io_msg(&e)))?;
         self.ensure_inside(path, &c)?;
+        if !c.is_file() {
+            return Err(format!("{path}: not a file"));
+        }
         Ok(c)
     }
 
-    /// Checks that `path` may be written, without touching the filesystem.
-    pub fn check_write(&self, path: &str) -> Result<(), String> {
-        self.write_target(path, false).map(|_| ())
+    /// Checks that `path` may be written, without changing the filesystem. Returns where the
+    /// file would land.
+    pub fn check_write(&self, path: &str) -> Result<PathBuf, String> {
+        self.write_target(path, false)
     }
 
     /// Resolves a file for writing, creating missing parent directories inside the root.
@@ -65,17 +123,20 @@ impl Sandbox {
         // Find the nearest existing ancestor; everything below it is plain names (checked by join).
         let mut existing = parent.to_path_buf();
         let mut missing = Vec::new();
-        while !existing.exists() {
+        while fs::symlink_metadata(&existing).is_err() {
             missing.push(existing.file_name().ok_or_else(|| format!("{path}: bad path"))?.to_owned());
             existing = existing.parent().ok_or_else(|| format!("{path}: bad path"))?.to_path_buf();
         }
-        let mut dir = dunce::canonicalize(&existing).map_err(|e| format!("{path}: {e}"))?;
+        let mut dir = dunce::canonicalize(&existing).map_err(|e| format!("{path}: {}", io_msg(&e)))?;
         self.ensure_inside(path, &dir)?;
+        if !dir.is_dir() {
+            return Err(format!("{path}: a parent is a file, not a directory"));
+        }
         for m in missing.iter().rev() {
             dir.push(m);
         }
         if create_dirs {
-            fs::create_dir_all(&dir).map_err(|e| format!("{path}: {e}"))?;
+            fs::create_dir_all(&dir).map_err(|e| format!("{path}: {}", io_msg(&e)))?;
         }
         let target = dir.join(name);
         if let Ok(meta) = fs::symlink_metadata(&target) {
@@ -89,47 +150,53 @@ impl Sandbox {
         Ok(target)
     }
 
-    /// Reads a file of at most `max_bytes` bytes.
-    pub fn read_file(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    /// Reads a file of at most `max_bytes` bytes; `limit` names that limit in the error.
+    pub fn read_file(&self, path: &str, max_bytes: u64, limit: &str) -> Result<Vec<u8>, String> {
         let p = self.resolve_read(path)?;
-        let len = fs::metadata(&p).map_err(|e| format!("{path}: {e}"))?.len();
+        let len = fs::metadata(&p).map_err(|e| format!("{path}: {}", io_msg(&e)))?.len();
         if len > max_bytes {
-            return Err(format!("{path}: file is {len} bytes; max is {max_bytes} (limit max_file_bytes)"));
+            return Err(format!("{path}: file is {len} bytes; max is {max_bytes} (limit {limit})"));
         }
         let mut buf = Vec::with_capacity(len as usize);
-        File::open(&p).and_then(|f| f.take(max_bytes + 1).read_to_end(&mut buf)).map_err(|e| format!("{path}: {e}"))?;
+        File::open(&p)
+            .and_then(|f| f.take(max_bytes + 1).read_to_end(&mut buf))
+            .map_err(|e| format!("{path}: {}", io_msg(&e)))?;
         if buf.len() as u64 > max_bytes {
-            return Err(format!("{path}: file grew past {max_bytes} bytes while reading"));
+            return Err(format!("{path}: file grew past {max_bytes} bytes while reading (limit {limit})"));
         }
         Ok(buf)
     }
 
-    /// Writes `bytes` to `path` atomically: a temp file in the same directory, then rename.
-    pub fn write_file_atomic(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+    /// Writes `bytes` to a temp file next to `path` (creating parent directories inside the
+    /// root). Nothing appears at `path` until [`StagedWrite::commit`].
+    pub fn stage_write(&self, path: &str, bytes: &[u8]) -> Result<StagedWrite, String> {
         let target = self.resolve_write(path)?;
         let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
         tmp_name.push(".pigment-tmp");
         let tmp = target.with_file_name(tmp_name);
         let _ = fs::remove_file(&tmp); // stale leftover from a crash
-        let res = OpenOptions::new()
+        let staged = StagedWrite { tmp: Some(tmp.clone()), target, path: path.to_string() };
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
             .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()))
-            .and_then(|_| fs::rename(&tmp, &target));
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("{path}: {e}"));
-        }
-        Ok(())
+            .map_err(|e| format!("{path}: {}", io_msg(&e)))?;
+        Ok(staged)
     }
 
-    /// Validates a script path and joins it onto the base root.
+    /// Writes `bytes` to `path` atomically: a temp file in the same directory, then rename.
+    pub fn write_file_atomic(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.stage_write(path, bytes)?.commit()
+    }
+
+    /// Validates a script path and joins it onto the base root. Touches no filesystem.
     fn join(&self, path: &str) -> Result<PathBuf, String> {
         if path.is_empty() {
             return Err("empty path".into());
         }
-        let p = Path::new(path);
+        let norm = normalize_path(path);
+        let p = Path::new(&norm);
         for c in p.components() {
             match c {
                 Component::ParentDir => {
@@ -140,21 +207,28 @@ impl Sandbox {
                     if n.contains(':') {
                         return Err(format!("{path}: ':' is not allowed in a file name"));
                     }
+                    if n.ends_with('.') || n.ends_with(' ') {
+                        return Err(format!("{path}: a name may not end in '.' or ' '"));
+                    }
                     if is_reserved_name(&n) {
                         return Err(format!("{path}: '{n}' is a reserved device name"));
                     }
                 }
-                Component::Prefix(_) if !p.has_root() => {
-                    return Err(format!("{path}: drive-relative paths are not allowed"));
+                Component::Prefix(pre) => {
+                    if !matches!(pre.kind(), Prefix::Disk(_)) || !p.has_root() {
+                        return Err(format!(
+                            "{path}: only relative paths or plain absolute paths (C:/dir/file) are allowed"
+                        ));
+                    }
                 }
-                _ => {}
+                Component::RootDir | Component::CurDir => {}
             }
         }
         Ok(self.roots[0].join(p))
     }
 
     fn ensure_inside(&self, path: &str, canonical: &Path) -> Result<(), String> {
-        if self.roots.iter().any(|r| is_within(canonical, r)) {
+        if self.roots.iter().any(|r| canonical.starts_with(r)) {
             Ok(())
         } else {
             Err(format!("{path}: outside the allowed roots"))
@@ -162,24 +236,16 @@ impl Sandbox {
     }
 }
 
-/// Component-wise prefix test, case-insensitive on Windows.
-fn is_within(path: &Path, root: &Path) -> bool {
-    let norm = |c: Component| {
-        let s = c.as_os_str().to_string_lossy().into_owned();
-        if cfg!(windows) { s.to_lowercase() } else { s }
-    };
-    let mut pc = path.components();
-    root.components().all(|rc| pc.next().is_some_and(|c| norm(c) == norm(rc)))
-}
-
 /// Windows device names, rejected on every OS so scripts behave the same everywhere.
 fn is_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let rest: Vec<char> = chars.collect();
+    (prefix == "COM" || prefix == "LPT") && matches!(rest.as_slice(), ['1'..='9' | '¹' | '²' | '³'])
 }
 
 #[cfg(windows)]
@@ -199,10 +265,10 @@ mod tests {
 
     #[test]
     fn reserved_names() {
-        for n in ["CON", "con.png", "Nul", "COM1.txt", "lpt9", "aux "] {
+        for n in ["CON", "con.png", "Nul", "COM1.txt", "lpt9", "aux ", "COM¹.png", "lpt²", "CONIN$", "conout$.png"] {
             assert!(is_reserved_name(n), "{n}");
         }
-        for n in ["console.png", "COM0", "COM10", "nullable", "page.png"] {
+        for n in ["console.png", "COM0", "COM10", "nullable", "page.png", "COM", "LPT¹2"] {
             assert!(!is_reserved_name(n), "{n}");
         }
     }

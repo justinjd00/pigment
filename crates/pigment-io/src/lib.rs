@@ -8,19 +8,30 @@ mod codec;
 mod sandbox;
 
 pub use codec::{decode_png, encode_png};
-pub use sandbox::Sandbox;
+pub use sandbox::{Sandbox, StagedWrite, io_msg, normalize_path};
 
 use pigment_core::{Image, Limits};
 
+const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
 /// Reads and decodes the image at `path` (sandboxed, size-limited).
 pub fn load(sandbox: &Sandbox, path: &str, limits: &Limits) -> Result<Image, String> {
-    let bytes = sandbox.read_file(path, limits.max_file_bytes)?;
+    let bytes = sandbox.read_file(path, limits.max_file_bytes, "max_file_bytes")?;
     decode(&bytes, limits).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Width and height from an image header, without decoding pixels. `None` if unknown.
+pub fn peek_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(PNG_SIGNATURE) && bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+        let be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        return Some((be(16), be(20)));
+    }
+    None
 }
 
 /// Decodes image bytes, picking the codec from the file signature.
 pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, String> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if bytes.starts_with(PNG_SIGNATURE) {
         decode_png(bytes, limits)
     } else {
         Err("unsupported format (supported: png)".into())

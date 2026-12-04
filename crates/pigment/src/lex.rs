@@ -59,13 +59,14 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 while j < chars.len() && chars[j].is_ascii_alphanumeric() {
                     j += 1;
                 }
-                if j == i + 1 {
-                    // Comment.
+                let comment = matches!(chars.get(i + 1), None | Some(' ' | '\t' | '#' | '\r' | '\n'));
+                if comment {
                     while i < chars.len() && chars[i] != '\n' {
                         i += 1;
                     }
                 } else {
-                    let lit: String = chars[i + 1..j].iter().collect();
+                    // Show at least the one character after '#' when it is not alphanumeric.
+                    let lit: String = chars[i + 1..j.max(i + 2)].iter().collect();
                     let rgba = parse_hex_color(&lit).ok_or_else(|| {
                         Error::script(
                             span,
@@ -102,7 +103,10 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                             match chars.get(i + 1) {
                                 Some('"') => s.push('"'),
                                 Some('\\') => s.push('\\'),
-                                _ => return Err(Error::script(span, "bad escape; only \\\" and \\\\".into())),
+                                _ => {
+                                    let at = Span { line, col: col + (i - start) as u32 };
+                                    return Err(Error::script(at, "bad escape; only \\\" and \\\\".into()));
+                                }
                             }
                             i += 2;
                         }
@@ -133,7 +137,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 out.push((Tok::Ident(chars[i..j].iter().collect()), span));
                 i = j;
             }
-            _ => return Err(Error::script(span, format!("unexpected character '{c}'"))),
+            _ => return Err(Error::script(span, format!("unexpected character {c:?} (U+{:04X})", c as u32))),
         }
         col += (i - start) as u32;
     }
@@ -176,6 +180,18 @@ mod tests {
         );
         assert!(lex("#add").is_ok()); // a valid 3-digit colour, not a comment
         assert!(lex("#xyz").is_err());
+        // '#' must be followed by space, '#', end of line, or a colour.
+        assert!(lex("# c\n#\n## c\n#").is_ok());
+        let e = lex("x = #(oops").unwrap_err().to_string();
+        assert!(e.starts_with("error l1 c5: bad colour '#('"), "{e}");
+    }
+
+    #[test]
+    fn error_positions_and_invisible_characters() {
+        let e = lex(r#"x = load("abc\q.png")"#).unwrap_err().to_string();
+        assert_eq!(e, r#"error l1 c14: bad escape; only \" and \\"#);
+        let e = lex("x = \u{200b}1").unwrap_err().to_string();
+        assert_eq!(e, r"error l1 c5: unexpected character '\u{200b}' (U+200B)");
     }
 
     #[test]

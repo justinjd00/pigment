@@ -27,15 +27,15 @@ fn refuses(r: Result<impl std::fmt::Debug, String>, needle: &str) {
 fn sbx_reads_inside_root() {
     let (root, _) = setup("inside");
     let sb = Sandbox::new(&[&root]).unwrap();
-    assert_eq!(sb.read_file("in.txt", 100).unwrap(), b"in");
+    assert_eq!(sb.read_file("in.txt", 100, "test").unwrap(), b"in");
 }
 
 #[test]
 fn sbx_dotdot() {
     let (root, _) = setup("dotdot");
     let sb = Sandbox::new(&[&root]).unwrap();
-    refuses(sb.read_file("../outside/secret.txt", 100), "'..' is not allowed");
-    refuses(sb.read_file("sub/../../outside/secret.txt", 100), "'..' is not allowed");
+    refuses(sb.read_file("../outside/secret.txt", 100, "test"), "'..' is not allowed");
+    refuses(sb.read_file("sub/../../outside/secret.txt", 100, "test"), "'..' is not allowed");
     refuses(sb.check_write("../outside/x.png"), "'..' is not allowed");
 }
 
@@ -44,9 +44,9 @@ fn sbx_absolute_path_outside() {
     let (root, outside) = setup("absolute");
     let sb = Sandbox::new(&[&root]).unwrap();
     let p = outside.join("secret.txt");
-    refuses(sb.read_file(p.to_str().unwrap(), 100), "outside the allowed roots");
+    refuses(sb.read_file(p.to_str().unwrap(), 100, "test"), "outside the allowed roots");
     let inside = root.join("in.txt");
-    assert!(sb.read_file(inside.to_str().unwrap(), 100).is_ok());
+    assert!(sb.read_file(inside.to_str().unwrap(), 100, "test").is_ok());
 }
 
 #[test]
@@ -74,8 +74,8 @@ fn sbx_symlink_out() {
         return;
     }
     let sb = Sandbox::new(&[&root]).unwrap();
-    refuses(sb.read_file("link/secret.txt", 100), "outside the allowed roots");
-    refuses(sb.read_file("file_link", 100), "outside the allowed roots");
+    refuses(sb.read_file("link/secret.txt", 100, "test"), "outside the allowed roots");
+    refuses(sb.read_file("file_link", 100, "test"), "outside the allowed roots");
     refuses(sb.check_write("link/new.png"), "outside the allowed roots");
     refuses(sb.check_write("file_link"), "symlink");
 }
@@ -92,7 +92,7 @@ fn sbx_junction_out() {
         .is_ok_and(|o| o.status.success());
     assert!(ok, "mklink /J failed");
     let sb = Sandbox::new(&[&root]).unwrap();
-    refuses(sb.read_file("jn/secret.txt", 100), "outside the allowed roots");
+    refuses(sb.read_file("jn/secret.txt", 100, "test"), "outside the allowed roots");
     refuses(sb.check_write("jn/new.png"), "outside the allowed roots");
 }
 
@@ -101,7 +101,7 @@ fn sbx_ads_stream() {
     let (root, _) = setup("ads");
     let sb = Sandbox::new(&[&root]).unwrap();
     refuses(sb.check_write("in.txt:hidden"), "':' is not allowed");
-    refuses(sb.read_file("in.txt:$DATA", 100), "':' is not allowed");
+    refuses(sb.read_file("in.txt:$DATA", 100, "test"), "':' is not allowed");
 }
 
 #[test]
@@ -119,13 +119,13 @@ fn sbx_case_insensitive_root() {
     if cfg!(windows) {
         let lower = PathBuf::from(root.to_str().unwrap().to_lowercase());
         let sb = Sandbox::new(&[&lower]).unwrap();
-        assert_eq!(sb.read_file("IN.TXT", 100).unwrap(), b"in");
+        assert_eq!(sb.read_file("IN.TXT", 100, "test").unwrap(), b"in");
         let upper_abs = root.join("in.txt").to_str().unwrap().to_uppercase();
-        assert_eq!(sb.read_file(&upper_abs, 100).unwrap(), b"in");
+        assert_eq!(sb.read_file(&upper_abs, 100, "test").unwrap(), b"in");
     } else {
         // Case matters on Linux: a differently cased path is a different (missing) file.
         let sb = Sandbox::new(&[&root]).unwrap();
-        assert!(sb.read_file("IN.TXT", 100).is_err());
+        assert!(sb.read_file("IN.TXT", 100, "test").is_err());
     }
 }
 
@@ -134,7 +134,7 @@ fn sbx_multiple_roots() {
     let (root, outside) = setup("multi");
     let sb = Sandbox::new(&[&root, &outside]).unwrap();
     let p = outside.join("secret.txt");
-    assert_eq!(sb.read_file(p.to_str().unwrap(), 100).unwrap(), b"secret");
+    assert_eq!(sb.read_file(p.to_str().unwrap(), 100, "test").unwrap(), b"secret");
 }
 
 #[test]
@@ -154,4 +154,79 @@ fn sbx_check_write_creates_nothing() {
     let sb = Sandbox::new(&[&root]).unwrap();
     sb.check_write("new/dir/x.png").unwrap();
     assert!(!root.join("new").exists());
+}
+
+#[test]
+fn sbx_unc_device_and_verbatim_paths_refused_without_io() {
+    let (root, _) = setup("unc");
+    let sb = Sandbox::new(&[&root]).unwrap();
+    let start = std::time::Instant::now();
+    for p in [
+        r"\192.0.2.1\share\x.png",
+        "//192.0.2.1/share/x.png",
+        r"\?\C:\x.png",
+        "//?/C:/x.png",
+        r"\.\pipe\x",
+        r"\?\UNC\192.0.2.1\share\x.png",
+    ] {
+        assert!(sb.read_file(p, 100, "test").is_err(), "read {p}");
+        assert!(sb.check_write(p).is_err(), "write {p}");
+    }
+    // No network round-trip: every refusal happens before the filesystem is touched.
+    assert!(start.elapsed().as_millis() < 1000, "took {:?}", start.elapsed());
+    let escaped = root.parent().unwrap().join("escaped.png");
+    let verbatim = format!(r"\?\{}\a/../../escaped.png", root.display());
+    assert!(sb.write_file_atomic(&verbatim, b"x").is_err());
+    assert!(!escaped.exists());
+}
+
+#[test]
+fn sbx_trailing_dot_or_space_refused() {
+    let (root, _) = setup("trailing");
+    let sb = Sandbox::new(&[&root]).unwrap();
+    for p in ["out./a.png", "sub /x.png", "a.png.", "x.png "] {
+        refuses(sb.check_write(p), "may not end in '.' or ' '");
+    }
+}
+
+#[test]
+fn sbx_parent_is_a_file() {
+    let (root, _) = setup("parent_file");
+    let sb = Sandbox::new(&[&root]).unwrap();
+    refuses(sb.check_write("in.txt/x.png"), "a parent is a file");
+    refuses(sb.check_write("in.txt/deeper/x.png"), "a parent is a file");
+}
+
+#[test]
+fn sbx_backslash_is_a_separator_everywhere() {
+    let (root, _) = setup("backslash");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/f.txt"), b"f").unwrap();
+    let sb = Sandbox::new(&[&root]).unwrap();
+    assert_eq!(sb.read_file(r"sub\f.txt", 100, "test").unwrap(), b"f");
+    sb.write_file_atomic(r"sub\g.txt", b"g").unwrap();
+    assert_eq!(fs::read(root.join("sub/g.txt")).unwrap(), b"g");
+}
+
+#[test]
+fn sbx_errors_are_fixed_english() {
+    let (root, _) = setup("english");
+    let sb = Sandbox::new(&[&root]).unwrap();
+    assert_eq!(sb.read_file("missing.txt", 100, "test").unwrap_err(), "missing.txt: not found");
+    fs::create_dir_all(root.join("d")).unwrap();
+    assert_eq!(sb.read_file("d", 100, "test").unwrap_err(), "d: not a file");
+    assert_eq!(sb.read_file("in.txt", 1, "max_x").unwrap_err(), "in.txt: file is 2 bytes; max is 1 (limit max_x)");
+}
+
+#[test]
+fn sbx_staged_write_is_invisible_until_commit() {
+    let (root, _) = setup("staged");
+    let sb = Sandbox::new(&[&root]).unwrap();
+    let staged = sb.stage_write("a.bin", b"one").unwrap();
+    assert!(!root.join("a.bin").exists());
+    drop(staged);
+    let names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 1, "only in.txt may remain: {names:?}");
+    sb.stage_write("a.bin", b"two").unwrap().commit().unwrap();
+    assert_eq!(fs::read(root.join("a.bin")).unwrap(), b"two");
 }

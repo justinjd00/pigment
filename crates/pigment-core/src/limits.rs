@@ -13,6 +13,10 @@ pub struct Limits {
     pub max_script_bytes: usize,
     /// Most op calls one eval may run.
     pub max_ops: usize,
+    /// Deepest nesting of parentheses, calls and pipe stages in one expression.
+    pub max_depth: usize,
+    /// Most pixel and encoded-output bytes one eval may hold at once.
+    pub max_eval_bytes: u64,
 }
 
 impl Default for Limits {
@@ -23,6 +27,8 @@ impl Default for Limits {
             max_side: 32_768,
             max_script_bytes: 256 * 1024,
             max_ops: 10_000,
+            max_depth: 256,
+            max_eval_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }

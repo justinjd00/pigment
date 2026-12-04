@@ -33,8 +33,10 @@ pub enum Stmt {
     Expr(Expr),
 }
 
-pub fn parse(toks: &[(Tok, Span)]) -> Result<Vec<Stmt>, Error> {
-    let mut p = Parser { toks, pos: 0 };
+/// Parses a token stream. `max_depth` caps nesting (parentheses, calls and pipe stages)
+/// so evaluation cannot overflow the stack.
+pub fn parse(toks: &[(Tok, Span)], max_depth: usize) -> Result<Vec<Stmt>, Error> {
+    let mut p = Parser { toks, pos: 0, depth: 0, max_depth };
     let mut out = Vec::new();
     loop {
         while p.peek() == &Tok::Newline {
@@ -54,6 +56,8 @@ pub fn parse(toks: &[(Tok, Span)]) -> Result<Vec<Stmt>, Error> {
 struct Parser<'a> {
     toks: &'a [(Tok, Span)],
     pos: usize,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl Parser<'_> {
@@ -77,6 +81,24 @@ impl Parser<'_> {
         t
     }
 
+    /// Enters one nesting level; fails past `max_depth`.
+    fn enter(&mut self, span: Span) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err(Error::script(
+                span,
+                format!("nested more than {} levels deep (limit max_depth); split it into named steps", self.max_depth),
+            ));
+        }
+        Ok(())
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.peek() == &Tok::Newline {
+            self.pos += 1;
+        }
+    }
+
     fn expect(&mut self, want: Tok, what: &str) -> Result<Span, Error> {
         let (t, s) = self.next();
         if t == want { Ok(s) } else { Err(Error::script(s, format!("expected {what}, found {}", t.describe()))) }
@@ -94,6 +116,14 @@ impl Parser<'_> {
 
     /// `primary ('|' call)*`; a line that starts with `|` continues the previous pipe.
     fn pipe(&mut self) -> Result<Expr, Error> {
+        let start_depth = self.depth;
+        let r = self.pipe_stages();
+        self.depth = start_depth;
+        r
+    }
+
+    /// Each stage nests the expression one level deeper, so it counts toward `max_depth`.
+    fn pipe_stages(&mut self) -> Result<Expr, Error> {
         let mut lhs = self.primary()?;
         loop {
             let mut n = 0;
@@ -104,9 +134,8 @@ impl Parser<'_> {
                 return Ok(lhs);
             }
             self.pos += n + 1;
-            while self.peek() == &Tok::Newline {
-                self.pos += 1;
-            }
+            self.skip_newlines();
+            self.enter(self.span())?;
             match self.primary()? {
                 Expr::Call { name, span, mut args } => {
                     args.insert(0, Arg { name: None, value: lhs });
@@ -130,12 +159,18 @@ impl Parser<'_> {
             Tok::Color(c) => Expr::Color(c, span),
             Tok::Ident(name) if self.peek() == &Tok::LParen => {
                 self.pos += 1;
-                let args = self.args()?;
-                Expr::Call { name, span, args }
+                self.enter(span)?;
+                let args = self.args();
+                self.depth -= 1;
+                Expr::Call { name, span, args: args? }
             }
             Tok::Ident(name) => Expr::Var(name, span),
             Tok::LParen => {
-                let e = self.pipe()?;
+                self.enter(span)?;
+                let e = self.pipe_in_parens();
+                self.depth -= 1;
+                let e = e?;
+                self.skip_newlines();
                 self.expect(Tok::RParen, "')'")?;
                 e
             }
@@ -179,9 +214,7 @@ impl Parser<'_> {
     }
 
     fn pipe_in_parens(&mut self) -> Result<Expr, Error> {
-        while self.peek() == &Tok::Newline {
-            self.pos += 1;
-        }
+        self.skip_newlines();
         self.pipe()
     }
 }
@@ -193,7 +226,7 @@ mod tests {
 
     /// Parse tree as text with spans removed, to compare shapes.
     fn p(src: &str) -> String {
-        let dbg = format!("{:?}", parse(&lex(src).unwrap()).unwrap());
+        let dbg = format!("{:?}", parse(&lex(src).unwrap(), 64).unwrap());
         let mut out = String::new();
         let mut rest = dbg.as_str();
         while let Some(i) = rest.find("Span {") {
@@ -210,8 +243,32 @@ mod tests {
     }
 
     #[test]
+    fn grouping_parens_ignore_newlines() {
+        assert_eq!(
+            p("x = (
+ load(\"a\")
+)"),
+            p("x = load(\"a\")")
+        );
+    }
+
+    #[test]
+    fn depth_limit_counts_parens_calls_and_pipe_stages() {
+        let ok = |src: &str| parse(&lex(src).unwrap(), 4).is_ok();
+        assert!(ok("((((1))))"));
+        assert!(!ok("(((((1)))))"));
+        assert!(ok("a | f() | f() | f()")); // k stages need k+1 levels: the last call nests once more
+        assert!(!ok("a | f() | f() | f() | f()"));
+        assert!(ok("f(f(f(f(1))))"));
+        assert!(!ok("f(f(f(f(f(1)))))"));
+        // Depth is per expression, not per script.
+        assert!(ok("((((1))))
+((((1))))"));
+    }
+
+    #[test]
     fn errors_point_at_the_token() {
-        let e = parse(&lex("a = crop(1,\n 2 3)").unwrap()).unwrap_err();
+        let e = parse(&lex("a = crop(1,\n 2 3)").unwrap(), 64).unwrap_err();
         assert_eq!(e.to_string(), "error l2 c4: expected ',' or ')', found number 3");
     }
 }

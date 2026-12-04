@@ -57,3 +57,40 @@ Newest last.
   buffer is allocated, and the PNG decoder's own allocation cap is set to what that image needs.
 - **rustfmt `max_width = 120`.**
 - **`--json` output moves to M2**, where `serde_json` arrives anyway.
+
+## 2026-12-04 — M0 hardening (after adversarial review)
+
+An independent review of M0 found 14 confirmed defects; all are fixed and each has a
+regression test (`crates/pigment/tests/m0_hardening.rs`, `crates/pigment-io/tests/sandbox.rs`).
+
+- **Nesting limit** `max_depth = 256` (parentheses, calls and pipe stages per expression), and
+  eval runs on its own thread with a fixed 64 MiB stack. Before, a 6 KB script of nested
+  parentheses overflowed the stack and aborted the process. The fixed stack makes the limit
+  hold the same way on every OS and for library callers (Windows main threads have 1 MiB).
+- **Two-phase commit.** All outputs are first written as temp files, then renamed. Conflicts
+  inside one eval are script errors at `save()` time: the same target twice (compared
+  case-insensitively on every OS), a file that another save needs as a directory, an existing
+  file used as a directory, and `load()` of a file saved earlier in the same eval. If a rename
+  itself fails, the error says exactly which files were written (`(partial write: …)`)
+  instead of `(nothing written)`.
+- **Only plain local paths.** UNC (`\host\share`), device (`\.\`) and verbatim (`\?\`) paths
+  are refused before any filesystem call. Before, `load("\\host\share\x.png")` made an
+  outbound SMB connection (credential leak) before the root check.
+- **`\` is a path separator on every OS**, for every op and the CLI script path, so a script
+  names the same files on Windows and Linux.
+- **Names ending in `.` or space are refused** (Windows silently strips them, Linux keeps them).
+- **Root containment compares canonical paths exactly**, not case-folded: both sides come from
+  canonicalization, and case-folding let a case-sensitive sibling directory (`Img` vs `img`)
+  escape.
+- **Reserved names** now include `COM¹`–`COM³`, `LPT¹`–`LPT³`, `CONIN$`, `CONOUT$`.
+- **I/O errors are fixed English phrases** (`not found`, `permission denied`, …) instead of the
+  OS's localized text, so reports are identical across machines.
+- **Per-eval memory budget** `max_eval_bytes = 2 GiB`: images held in variables and arguments
+  (each counted once; names share pixels, they never copy) plus encoded outputs. Checked from
+  the PNG header before decoding.
+- **Scripts:** a leading UTF-8 BOM is ignored; an oversized script fails with exit 1 and the
+  same message from a file, stdin or `-e`; non-UTF-8 bytes and arguments are reported, not
+  panicked on.
+- **Lexer:** `#` starts a comment only before a space, tab, `#` or end of line (as documented);
+  invisible characters are shown escaped with their code point; escape errors point at the
+  backslash. Grouping parentheses may span lines.
