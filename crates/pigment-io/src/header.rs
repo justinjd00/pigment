@@ -96,7 +96,8 @@ fn png_chunks(b: &[u8]) -> (bool, u64) {
         let len = be32(b, i);
         match &b[i + 4..i + 8] {
             b"tRNS" => trns = true,
-            b"eXIf" => exif += u64::from(len),
+            // Clamped to the bytes present: png cannot buffer more than the file holds.
+            b"eXIf" => exif += u64::from(len).min((b.len() - (i + 8)) as u64),
             b"IDAT" | b"IEND" => break,
             _ => {}
         }
@@ -310,10 +311,10 @@ fn webp(b: &[u8]) -> Result<Header, String> {
             Ok(header(w, h, alpha, lossless_scratch(w, h, size)))
         }
         b"VP8X" => {
+            let x = b.get(start..start + 10).ok_or_else(truncated)?;
             if size != 10 {
                 return Err("bad webp: VP8X chunk is not 10 bytes".into());
             }
-            let x = b.get(start..start + 10).ok_or_else(truncated)?;
             if x[0] & 0x02 != 0 {
                 return Err(animated());
             }

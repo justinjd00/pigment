@@ -211,8 +211,8 @@ Codecs:
   file peaked at 689 MB), so lossless WebPs over about 6 MB fail the default budget. WebP
   chunk sizes are clamped to the bytes present. Lossy WebP reserves 4 bytes per chunk byte
   (the last partition is read with `read_to_end`, then copied). PNG decode reserves 1 MiB
-  plus 16 rows of `8·w` bytes, plus 3 bytes per eXIf byte (png buffers it whole, then
-  clones it). A load reserves the file's length before reading it.
+  plus 16 rows of `8·w` bytes, plus 3 bytes per eXIf byte present in the file (png buffers
+  it whole, then clones it). A load reserves the file's length before reading it.
 - **After a JPEG decode every pixel must be opaque**, else `bad jpeg: image data ends before
   the last pixel`. The codec fuzz found files (a DQT inside the scan, then EOI) that zune
   accepts in strict mode while leaving the bottom unwritten.

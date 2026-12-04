@@ -87,6 +87,9 @@ fn jpeg_extended_xmp_flood_is_refused() {
     // it as a segment could be made to jump over segments zune parses.
     let hidden = [&[0xff, 0xd8, 0xff, 0x00][..], &xmp.repeat(65), &base[2..]].concat();
     assert_eq!(err(&hidden), "bad jpeg: expected a marker at byte 3");
+    // A frame header and then EOI: no scan data.
+    let sos = segment_at(&base, |m| m == 0xda);
+    assert_eq!(err(&[&base[..sos], &[0xff, 0xd9][..]].concat()), "bad jpeg: no image data (SOS) found");
     // So are standalone markers (RSTn, TEM, SOI) before the scan data: zune reads a length
     // after them, a walk that does not would lose step with it.
     for m in [0x01, 0xd0, 0xd7, 0xd8] {
@@ -231,6 +234,10 @@ fn webp_chunk_size_is_clamped_to_the_file() {
         // At most the padding byte of an odd-sized chunk more than the honest file.
         assert!(lying.scratch_bytes <= honest.scratch_bytes + 300, "{name}: {lying:?} vs {honest:?}");
     }
+    // A file cut inside its VP8X chunk is still a truncated header.
+    let f = input("ff_lossy_alpha.webp");
+    assert_eq!(&f[12..16], b"VP8X");
+    assert_eq!(peek_header(&f[..25]).unwrap_err(), "bad webp: truncated header");
     // An ALPH chunk that claims the rest of the file hides the image chunk after it, as it
     // does from image-webp: a format error, not a 3 GiB reservation.
     let mut f = input("ff_lossy_alpha.webp");
@@ -292,6 +299,16 @@ fn png_exif_chunk_is_reserved() {
     // A private chunk of the same size is skipped unread and reserves nothing.
     let f = png_file(64, 64, ColorType::Rgba, BitDepth::Eight, &[(b"prVt", exif)]);
     assert_eq!(peek_header(&f).unwrap().scratch_bytes, MIB + 16 * (8 * 64 + 1));
+    // An eXIf length past the end of the file counts only the bytes present, so a small
+    // corrupt file is a format error, not a 6 GiB budget error.
+    let mut f = png_file(64, 64, ColorType::Rgba, BitDepth::Eight, &[(b"eXIf", vec![0x4d; 100])]);
+    let at = f.windows(4).position(|w| w == b"eXIf").unwrap() - 4;
+    f[at..at + 4].copy_from_slice(&0x7fff_ffffu32.to_be_bytes());
+    let present = (f.len() - (at + 8)) as u64;
+    let h = peek_header(&f).unwrap();
+    assert_eq!(h.scratch_bytes, MIB + 16 * (8 * 64 + 1) + 3 * present);
+    let e = decode_with_header(&f, &h).unwrap_err();
+    assert!(e.starts_with("bad png: "), "{e}");
 }
 
 #[test]
