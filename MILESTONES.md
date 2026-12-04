@@ -54,4 +54,4 @@ An adversarial review of the first M1 commit confirmed 43 findings (many duplica
 serious ones were exponential time, stack overflow and memory outside the budget from shapes
 built as closures, and values the budget did not see. All but two low ones are fixed, with
 regression tests in `crates/pigment/tests/m1_hardening.rs`; see `docs/decisions.md`.
-Totals: 84 tests, 0 failures. Release binary 694 KB on Windows (local build).
+Totals: 84 tests, 0 failures on Windows and Linux (CI). Release binary 694 KB on Windows, 796 KB on Linux.
