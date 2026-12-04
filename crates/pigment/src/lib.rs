@@ -11,12 +11,14 @@
 //! keeps named masks between evals.
 #![forbid(unsafe_code)]
 
+mod batch;
 mod eval;
 mod lex;
 mod ops;
 mod parse;
 
-pub use eval::{Report, Session, eval};
+pub use batch::{BatchSummary, plan_batch, run_batch};
+pub use eval::{BatchFile, Report, Session, eval};
 pub use pigment_core::{Image, Limits};
 pub use pigment_io::Sandbox;
 

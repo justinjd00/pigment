@@ -1,0 +1,16 @@
+file pages/a.png -> out/a.png
+ok
+ l2 load pages/a.png 64x64
+ l3 blur sigma=150 (1.50 px): 1584 px changed in 0,0,64,64
+ l3 check ok: size_eq
+ wrote out/a.png 64x64
+file pages/b.png -> out/b.png
+error l3 c20: check size_eq(64, 64) failed: image is 96x96, expected 64x64
+(nothing written)
+file pages/c.png -> out/c.png
+ok
+ l2 load pages/c.png 64x64
+ l3 blur sigma=150 (1.50 px): 496 px changed in 0,0,64,64
+ l3 check ok: size_eq
+ wrote out/c.png 64x64
+batch 2 ok, 1 failed: pages/b.png

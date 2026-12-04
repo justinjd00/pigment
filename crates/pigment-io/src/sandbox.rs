@@ -190,6 +190,63 @@ impl Sandbox {
         self.stage_write(path, bytes)?.commit()
     }
 
+    /// Lists the files matching `pattern`, at most `max` of them, sorted by bytes.
+    ///
+    /// `*` (any run) and `?` (one character) work in the last path component only; `**`,
+    /// `[...]` and `{a,b}` are not patterns. Case is ignored per character. A leading `.` must
+    /// be matched literally, so `*` skips hidden files. The directory part goes through the
+    /// sandbox like any path; directories in it, and names that are not UTF-8, never match.
+    /// Results keep the pattern's spelling of the directory (`pages/` + name).
+    pub fn glob(&self, pattern: &str, max: usize) -> Result<Vec<String>, String> {
+        let pattern = normalize_path(pattern);
+        let (dir, name) = pattern.split_at(pattern.rfind('/').map_or(0, |i| i + 1));
+        if pattern.contains("**") {
+            return Err(format!("{pattern}: '**' is not supported; * and ? match inside one directory"));
+        }
+        if dir.contains(['*', '?']) {
+            return Err(format!("{pattern}: * and ? work only in the file name, not in a directory"));
+        }
+        if name.is_empty() {
+            return Err(format!("{pattern}: ends in '/'; add a file pattern, e.g. \"{pattern}*.png\""));
+        }
+        let base = if dir.is_empty() {
+            self.roots[0].clone()
+        } else {
+            // Rebuilt from its components, "pages/" is looked up as "pages", so a file there is
+            // "not a directory" on every OS.
+            let full: PathBuf = self.join(dir)?.components().collect();
+            let c = dunce::canonicalize(&full).map_err(|e| format!("{dir}: {}", io_msg(&e)))?;
+            self.ensure_inside(dir, &c)?;
+            if !c.is_dir() {
+                return Err(format!("{dir}: not a directory"));
+            }
+            c
+        };
+        let shown = if dir.is_empty() { "." } else { dir };
+        let list_err = |e: io::Error| format!("{shown}: {}", io_msg(&e));
+        let pat: Vec<char> = name.chars().collect();
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&base).map_err(list_err)? {
+            let entry = entry.map_err(list_err)?;
+            let Ok(n) = entry.file_name().into_string() else { continue };
+            // `is_dir` follows links, so a link to a directory is skipped as well.
+            if !glob_match(&pat, &n.chars().collect::<Vec<_>>()) || entry.path().is_dir() {
+                continue;
+            }
+            if out.len() == max {
+                return Err(format!(
+                    "{pattern}: matches more than {max} files (limit max_batch_files); narrow the pattern"
+                ));
+            }
+            out.push(format!("{dir}{n}"));
+        }
+        out.sort();
+        if let Some(p) = out.iter().find(|p| p.contains('\\')) {
+            return Err(format!("{p}: a file name containing '\\' is not supported; rename the file"));
+        }
+        Ok(out)
+    }
+
     /// Validates a script path and joins it onto the base root. Touches no filesystem.
     fn join(&self, path: &str) -> Result<PathBuf, String> {
         if path.is_empty() {
@@ -234,6 +291,36 @@ impl Sandbox {
             Err(format!("{path}: outside the allowed roots"))
         }
     }
+}
+
+/// `*` and `?` against a file name. A leading `.` in the name must be matched literally.
+fn glob_match(p: &[char], n: &[char]) -> bool {
+    if n.first() == Some(&'.') && p.first() != Some(&'.') {
+        return false;
+    }
+    // Greedy with backtracking to the last `*`: linear in practice, O(p·n) at worst.
+    let (mut pi, mut ni, mut star, mut mark) = (0, 0, None, 0);
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == '*' {
+            (star, mark) = (Some(pi), ni);
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || same_char(p[pi], n[ni])) {
+            pi += 1;
+            ni += 1;
+        } else if let Some(s) = star {
+            mark += 1;
+            (pi, ni) = (s + 1, mark);
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Equal ignoring case, one character against one: `?` stays one character even where a
+/// case mapping gives two (`İ` lower-cases to `i̇`).
+fn same_char(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
 }
 
 /// Windows device names, rejected on every OS so scripts behave the same everywhere.

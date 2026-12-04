@@ -1,6 +1,6 @@
 //! M1: masks, recolor, checks as contracts, strict rollback, named masks in a session.
 
-use pigment::{ErrorKind, Limits, Sandbox, Session, eval};
+use pigment::{BatchFile, ErrorKind, Limits, Sandbox, Session, eval};
 use pigment_core::fixtures::{self, Rng};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -310,7 +310,15 @@ fn m1_fuzz_10k_scripts_no_panic() {
             s.push_str(&expr(&mut rng, 4));
             s.push('\n');
         }
-        let res = if i % 2 == 0 { session.eval(&s, &sb, &lim) } else { eval(&s, &sb, &lim) };
+        // Every fourth script runs as a batch file, half of them without --out.
+        let res = match i % 4 {
+            0 | 2 => session.eval(&s, &sb, &lim),
+            1 => eval(&s, &sb, &lim),
+            _ => {
+                let output = (i % 8 == 3).then(|| "o.png".to_string());
+                Session::default().eval_file(&s, &sb, &lim, &BatchFile { input: "lines.png".into(), output })
+            }
+        };
         match res {
             Ok(_) => ok += 1,
             Err(e) => {
@@ -374,6 +382,8 @@ const OPS: &[&str] = &[
     "curves",
     "composite",
     "diff_vs",
+    "input",
+    "output",
     "fooo",
 ];
 const PARAMS: &[&str] = &[

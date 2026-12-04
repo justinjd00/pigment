@@ -174,7 +174,8 @@ fn agent_text_is_short_and_teaches() {
     let long = "b".repeat(100_000);
     for s in [format!("x = 1 \"{long}\""), format!("x = {long}(1)"), format!("x = #{long}"), format!("x = {long}")] {
         let e = run(&r, &s).unwrap_err();
-        assert!(e.len() < 300, "{} bytes: {}", e.len(), &e[..100]);
+        // The unknown-op error lists every op name (31 since M1b's input/output).
+        assert!(e.len() < 330, "{} bytes: {}", e.len(), &e[..100]);
     }
     let many: String = (0..50).map(|i| format!("v{i} = 1\n")).collect();
     let e = run(&r, &format!("{many}x = nope")).unwrap_err();

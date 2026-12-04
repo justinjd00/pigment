@@ -132,24 +132,42 @@ impl Session {
     /// Masks named with `name()` are kept for later evals, but only if the whole eval
     /// succeeded: a failed eval leaves the session exactly as it was.
     pub fn eval(&mut self, script: &str, sandbox: &Sandbox, limits: &Limits) -> Result<Report, Error> {
+        self.eval_as(script, sandbox, limits, None)
+    }
+
+    /// Runs `script` as one file of a batch: like [`Session::eval`], with `input()` and
+    /// `output()` giving the file's paths, and `save` allowed only to `output()`.
+    pub fn eval_file(
+        &mut self,
+        script: &str,
+        sandbox: &Sandbox,
+        limits: &Limits,
+        file: &BatchFile,
+    ) -> Result<Report, Error> {
+        self.eval_as(script, sandbox, limits, Some(file))
+    }
+
+    fn eval_as(
+        &mut self,
+        script: &str,
+        sandbox: &Sandbox,
+        limits: &Limits,
+        batch: Option<&BatchFile>,
+    ) -> Result<Report, Error> {
         let session = &*self;
-        // Evaluation recurses once per nesting level (bounded by `max_depth`). Run it on a
-        // thread with a fixed, generous stack so the depth limit holds whatever stack the
-        // caller has (Windows main threads get only 1 MiB).
-        let (report, named) = std::thread::scope(|s| {
-            std::thread::Builder::new()
-                .name("pigment-eval".into())
-                .stack_size(EVAL_STACK_BYTES)
-                .spawn_scoped(s, || eval_here(script, sandbox, limits, session))
-                .map_err(|e| {
-                    Error::new(ErrorKind::Io, None, format!("cannot start eval thread: {}", pigment_io::io_msg(&e)))
-                })?
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })?;
+        let run = || run_stmts(&parse_script(script, limits)?, sandbox, limits, session, batch);
+        let (report, named) = on_eval_thread(run).unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         self.masks.extend(named);
         Ok(report)
     }
+}
+
+/// One file of a batch: the paths `input()` and `output()` return, normalized (`/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchFile {
+    pub input: String,
+    /// `None` when the batch has no `--out`.
+    pub output: Option<String>,
 }
 
 /// The result of a successful eval.
@@ -189,6 +207,8 @@ pub(crate) struct Ctx<'a> {
     pub sandbox: &'a Sandbox,
     pub limits: &'a Limits,
     pub session: &'a Session,
+    /// The file being run, when this eval is one file of a batch.
+    pub batch: Option<&'a BatchFile>,
     budget: Rc<Budget>,
     pub vars: BTreeMap<String, Value>,
     /// Masks named in this eval (held, so they count toward the budget); they join the
@@ -234,21 +254,47 @@ pub fn eval(script: &str, sandbox: &Sandbox, limits: &Limits) -> Result<Report, 
 /// Stack for the eval thread: room for `max_depth` = 256 levels with margin, even in debug builds.
 const EVAL_STACK_BYTES: usize = 64 * 1024 * 1024;
 
-fn eval_here(
-    script: &str,
-    sandbox: &Sandbox,
-    limits: &Limits,
-    session: &Session,
-) -> Result<(Report, BTreeMap<String, Named>), Error> {
+/// Runs `f` on a thread with a fixed, generous stack. Lexing, parsing and evaluation recurse
+/// once per nesting level (bounded by `max_depth`), so the depth limit then holds whatever
+/// stack the caller has (Windows main threads get only 1 MiB). A panic comes back as `Err`.
+pub(crate) fn on_eval_thread<R: Send>(
+    f: impl FnOnce() -> Result<R, Error> + Send,
+) -> std::thread::Result<Result<R, Error>> {
+    std::thread::scope(|s| {
+        match std::thread::Builder::new().name("pigment-eval".into()).stack_size(EVAL_STACK_BYTES).spawn_scoped(s, f) {
+            Ok(h) => h.join(),
+            Err(e) => Ok(Err(Error::new(
+                ErrorKind::Io,
+                None,
+                format!("cannot start eval thread: {}", pigment_io::io_msg(&e)),
+            ))),
+        }
+    })
+}
+
+/// Checks the script size, drops a leading BOM, lexes and parses. Run it on the eval thread.
+pub(crate) fn parse_script(script: &str, limits: &Limits) -> Result<Vec<Stmt>, Error> {
     if script.len() > limits.max_script_bytes {
         return Err(crate::script_too_long(limits));
     }
     let script = script.strip_prefix('\u{feff}').unwrap_or(script);
-    let stmts = parse(&lex(script)?, limits.max_depth)?;
+    parse(&lex(script)?, limits.max_depth)
+}
+
+/// Runs parsed statements as one transaction; `batch` is the file when this eval is one file
+/// of a batch. Run it on the eval thread.
+pub(crate) fn run_stmts(
+    stmts: &[Stmt],
+    sandbox: &Sandbox,
+    limits: &Limits,
+    session: &Session,
+    batch: Option<&BatchFile>,
+) -> Result<(Report, BTreeMap<String, Named>), Error> {
     let mut ctx = Ctx {
         sandbox,
         limits,
         session,
+        batch,
         budget: Rc::new(Budget { used: Cell::new(0), max: limits.max_eval_bytes }),
         vars: BTreeMap::new(),
         named: BTreeMap::new(),
@@ -263,7 +309,7 @@ fn eval_here(
         };
         ctx.vars.insert(k.clone(), v);
     }
-    for st in &stmts {
+    for st in stmts {
         match st {
             Stmt::Assign { name, span, expr } => {
                 if is_op(name) {
@@ -561,11 +607,15 @@ impl Ctx<'_> {
         Ok(Args { span, op: op.name, label: String::new(), slots, rest, base: None })
     }
 
-    /// The comparison key of a would-be write target: canonical location, lower-cased.
     pub(crate) fn target_key(&self, path: &str) -> Result<PathBuf, String> {
-        let t = self.sandbox.check_write(path)?;
-        Ok(PathBuf::from(t.to_string_lossy().to_lowercase()))
+        target_key(self.sandbox, path)
     }
+}
+
+/// The comparison key of a would-be write target: canonical location, lower-cased.
+pub(crate) fn target_key(sandbox: &Sandbox, path: &str) -> Result<PathBuf, String> {
+    let t = sandbox.check_write(path)?;
+    Ok(PathBuf::from(t.to_string_lossy().to_lowercase()))
 }
 
 pub(crate) fn mask_bytes(m: &Mask) -> u64 {

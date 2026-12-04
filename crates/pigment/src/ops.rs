@@ -79,6 +79,7 @@ pub(crate) const OPS: &[Op] = &[
         run: op_flood,
     },
     Op { name: "grow", params: &[p("mask", Req), p("n", Int(1))], run: op_grow },
+    Op { name: "input", params: &[], run: op_input },
     Op {
         name: "levels",
         params: &[
@@ -96,6 +97,7 @@ pub(crate) const OPS: &[Op] = &[
     Op { name: "load", params: &[p("path", Req)], run: op_load },
     Op { name: "name", params: &[p("mask", Req), p("name", Req)], run: op_name },
     Op { name: "no_new_colors", params: &[], run: op_no_new_colors },
+    Op { name: "output", params: &[], run: op_output },
     Op { name: "palette", params: &[p("colors", Rest)], run: op_palette },
     Op { name: "palette_in", params: &[p("mask", Req), p("palette", Req), p("tol", Int(0))], run: op_palette_in },
     Op { name: "palette_map", params: &[p("img", Req), p("palette", Req), p("mask", Opt)], run: op_palette_map },
@@ -372,10 +374,49 @@ fn op_resize(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     Ok(Value::Image(ctx.hold_image(out)))
 }
 
+/// The batch file's input path; only in a batch.
+fn op_input(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    match ctx.batch {
+        Some(f) => Ok(Value::Str(f.input.clone())),
+        None => Err(Error::script(
+            a.span,
+            "input() works only in a batch: pigment eval script.pig --each \"pages/*.png\"".into(),
+        )),
+    }
+}
+
+/// The batch file's `--out` path; only in a batch that has `--out`.
+fn op_output(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
+    match ctx.batch.and_then(|f| f.output.as_ref()) {
+        Some(o) => Ok(Value::Str(o.clone())),
+        None => Err(Error::script(a.span, "output() needs --out, e.g. --out \"out/{stem}.png\"".into())),
+    }
+}
+
 fn op_save(ctx: &mut Ctx, a: &Args) -> Result<Value, Error> {
     let img = a.image(0, "img")?;
     let path = normalize_path(a.str(1, "path")?);
     let at = a.slot(1).span;
+    // In a batch, each file writes its own output and nothing else.
+    if let Some(f) = ctx.batch {
+        match &f.output {
+            None => {
+                return Err(Error::script(
+                    at,
+                    "this batch has no --out, so the script cannot save; add --out \"out/{stem}.png\"".into(),
+                ));
+            }
+            Some(out) if *out != path => {
+                return Err(Error::script(
+                    at,
+                    format!(
+                        "{path}: in a batch each file may save only to its own output \"{out}\"; use | save(output())"
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     // Validate the target and encode now, so a bad path fails before anything is written.
     let key = ctx.target_key(&path).map_err(|e| Error::io(at, e))?;
     for p in &ctx.pending {
